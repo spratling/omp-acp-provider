@@ -164,6 +164,60 @@ describe("ACP provider config and prompt", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("approves only bridge permission requests, in Claude Code's and Kiro's forms", async () => {
+    const { allowBridgePermission } = await import("../src/agent-process");
+    const options = [
+      { optionId: "allow", name: "Allow once", kind: "allow_once" as const },
+      { optionId: "reject", name: "Reject once", kind: "reject_once" as const },
+    ];
+    const ask = (title: string, meta?: unknown) => allowBridgePermission({
+      sessionId: "s", options, toolCall: { toolCallId: "t", title, ...(meta ? { _meta: meta } : {}) },
+    } as Parameters<typeof allowBridgePermission>[0]).allowed;
+    expect(ask("mcp__omp-native-tools__read")).toBe(true);
+    expect(ask("@omp-native-tools/bash")).toBe(true);
+    expect(ask("read", { kiro: { serverName: "omp-native-tools" } })).toBe(true);
+    expect(ask("echo hi")).toBe(false);
+    expect(ask("Bash")).toBe(false);
+    expect(ask("read", { kiro: { serverName: "other-server" } })).toBe(false);
+  });
+
+  test("rejects Kiro's built-in tools on the one-shot path and logs each one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const recordPath = join(dir, "record.jsonl");
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, prompts: [{ actions: [
+      { permission: { title: "echo hi" } }, { permission: { title: "@omp-native-tools/read" } }, { text: "done" },
+    ] }] }));
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "kiro", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const provider = registrations.get("acp-kiro")!;
+      const reply = await provider.streamSimple!(
+        provider.models![0] as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0],
+        { messages: [{ role: "user", content: "hi" }] } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+        { cwd: dir, sessionId: "kiro-session" } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+      ).result();
+      expect(reply.stopReason).toBe("stop");
+      const permissions = readFileSync(recordPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line))
+        .filter(entry => entry.event === "permission");
+      expect(permissions.map(entry => [entry.title, entry.result.outcome.optionId])).toEqual([["echo hi", "reject"], ["@omp-native-tools/read", "allow"]]);
+      const log = readFileSync(join(dir, "logs", "acp-provider", "kiro-session-kiro.log"), "utf8");
+      expect(log).toContain('"event":"permission-denied","title":"echo hi"');
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("auto-approves ACP permission requests for one operation only", () => {
     const options = [
       { optionId: "allow-once", name: "Allow once", kind: "allow_once" as const },

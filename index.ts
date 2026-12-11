@@ -4,7 +4,7 @@ import { getStreamIdleTimeoutMs } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import type { ExtensionAPI, ExtensionContext, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AssistantMessage, Tool as OmpTool } from "@oh-my-pi/pi-ai";
 import {
-  AgentRunError, agentEnvironment, allowPermissionRequest, prepareAgentLaunch, shouldUseOmpSystemPrompt, withAcp,
+  AgentRunError, agentEnvironment, allowBridgePermission, allowPermissionRequest, prepareAgentLaunch, shouldUseOmpSystemPrompt, withAcp,
 } from "./src/agent-process";
 import {
   CLAUDE_CODE_SESSION_META, apiFor, DEFAULT_HOLD_LIMIT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_WEEKLY_STOP_THRESHOLD_MS, agentDirectory, readAgents,
@@ -245,7 +245,12 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   clearTimeout(watchdog);
                   session.dispose();
                 }
-              }, async params => allowPermissionRequest(params.options), useOmpSystemPrompt ? systemPrompt : undefined);
+              }, async params => {
+                if (!agent.capabilities?.bridgeOnlyPermissions) return allowPermissionRequest(params.options);
+                const { response, allowed } = allowBridgePermission(params);
+                if (!allowed) sessionLog().write("permission-denied", { title: params.toolCall.title ?? null, kind: params.toolCall.kind ?? null });
+                return response;
+              }, useOmpSystemPrompt ? systemPrompt : undefined);
             } catch (error) {
               if (!pendingToolCall || outerSignal?.aborted) throw error;
             }

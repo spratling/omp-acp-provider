@@ -3,6 +3,13 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## Unreleased
+
+### Changed
+
+- `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
+  rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
+
 ## 0.2.0 - 2026-12-11
 
 Claude Code through `claude-agent-acp`: usage reporting, usage-limit fallback and persistent sessions. Needs OMP 19.5.
