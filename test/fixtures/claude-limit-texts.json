@@ -1,0 +1,103 @@
+{
+  "note": "No entry is a live capture yet. 2.1.83 entries follow the grammar read in its bundled cli.js; 2.1.345 entries are built from fragments in the native binary. Replace them with real captures from the session log (event limit-verdict) when a limit is hit. Expected times assume now = 2026-12-11T20:00:00Z and the system time zone UTC.",
+  "now": "2026-12-11T20:00:00Z",
+  "matches": [
+    {
+      "text": "Internal error: You've hit your session limit · resets 11pm (America/Los_Angeles)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T07:00:00Z" }
+    },
+    {
+      "text": "You've hit your weekly limit · resets Dec 14, 3pm (America/Los_Angeles)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "details",
+      "expect": { "limitKind": "weekly", "resetAt": "2026-12-14T23:00:00Z" }
+    },
+    {
+      "text": "You've hit your Opus limit · resets Dec 15, 9:30am (Europe/Berlin)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "data-json",
+      "expect": { "limitKind": "model", "resetAt": "2026-12-15T08:30:00Z" }
+    },
+    {
+      "text": "Internal error: You've hit your usage limit",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "unknown", "resetAt": null }
+    },
+    {
+      "text": "Internal error: You're out of extra usage · resets 4pm (UTC)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "unknown", "resetAt": "2026-12-12T16:00:00Z" }
+    },
+    {
+      "text": "Internal error: You've hit your limit · resets Jan 2, 3pm (America/New_York)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "unknown", "resetAt": "2027-01-02T20:00:00Z" }
+    },
+    {
+      "text": "Internal error: You've hit your session limit · resets 3:30pm",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar without a zone, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T15:30:00Z" }
+    },
+    {
+      "text": "Internal error: You’ve hit your session limit. It resets 11pm (America/Los_Angeles).",
+      "capturedFrom": "claude-code 2.1.345 (binary fragments, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T07:00:00Z" }
+    },
+    {
+      "text": "Internal error: You've reached your Fable limit for this week. It resets Dec 16, 10am (America/Los_Angeles).",
+      "capturedFrom": "claude-code 2.1.345 (binary fragments, not captured)",
+      "shape": "message",
+      "expect": { "limitKind": "model", "resetAt": "2026-12-16T18:00:00Z" }
+    },
+    {
+      "text": "You've hit your session limit · resets 11pm (America/Los_Angeles)",
+      "capturedFrom": "claude-code 2.1.83 (cli.js grammar, as a reply, not captured)",
+      "shape": "reply",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T07:00:00Z" }
+    },
+    {
+      "text": "Usage limit reached · set to continue automatically at 12:10am",
+      "capturedFrom": "claude-code 2.1.345 (seen interactively, not captured)",
+      "shape": "reply",
+      "expect": { "limitKind": "unknown", "resetAt": "2026-12-12T00:10:00Z" }
+    }
+  ],
+  "nonMatches": [
+    {
+      "text": "Internal error: API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+      "why": "overload"
+    },
+    {
+      "text": "Internal error: API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit\"}}",
+      "why": "temporary 429"
+    },
+    {
+      "text": "Internal error: Invalid API key · Please run /login",
+      "why": "login failure"
+    },
+    {
+      "text": "Internal error: Request timed out.",
+      "why": "timeout"
+    },
+    {
+      "text": "ACP agent exited\nACP stderr (last 5 lines, up to 400 chars):\nwarning: rate limit approaching, retrying in 2s",
+      "why": "stderr tail that mentions a rate limit"
+    },
+    {
+      "text": "Claude usage limit reached (5-hour limit). retry-after-ms=1000",
+      "why": "the plugin's own message"
+    },
+    {
+      "text": "When Claude Code says You've hit your session limit · resets 3pm, the plugin reports it to OMP.",
+      "why": "a reply that only mentions a limit text",
+      "shape": "reply"
+    }
+  ]
+}

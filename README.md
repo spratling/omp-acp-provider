@@ -1,42 +1,39 @@
 # omp-acp-provider
 
-将实现 ACP stable v1 stdio 协议的程序注册为 OMP provider/model。每个 ACP 配置分别注册一个 provider，可在 `/model` 中选择。
+Registers programs that speak the ACP stable v1 stdio protocol as OMP providers and models. Each configured ACP agent becomes
+its own provider, selectable in `/model`.
 
-## 快速开始
+This is a fork of [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). On top of upstream it adds, for Claude
+Code through `claude-agent-acp`: token usage and cost reporting, recognition of Claude's usage limits in the form OMP's retry
+and fallback logic understands, and an optional persistent session that keeps one Claude Code conversation alive across OMP's
+requests.
 
-将仓库推送至 GitHub 后，可直接安装（需要 `git`）：
+## Quick start
 
-```sh
-omp plugin install github:OhYee/omp-acp-provider
-```
-
-更新已安装的 Git 插件：
-
-```sh
-omp plugin upgrade omp-acp-provider
-```
-
-本地开发时，可在插件目录安装依赖并链接到 OMP：
+Install from a local checkout and link it into OMP:
 
 ```sh
 npm ci
 omp plugin link "$(pwd)"
 ```
 
-创建 `~/.omp/agent/acp-provider.json`：
+Create `~/.omp/agent/acp-provider.json`:
 
 ```json
 {
   "auto": {
-    "codebuddy": true,
+    "claude": true,
     "opencode": true
   }
 }
 ```
 
-`auto` 中将表内对应键设为 `true` 即启用该预设，可同时启用多个；未列出的 Agent 仍通过 `agents` 自定义。插件直接启动表中命令，不调用 `npx`，因此不会隐式下载或运行另一份 CLI。除 `claude` 和 `codex` 使用独立 ACP adapter 外，其余命令需已安装在 OMP 进程的 `PATH` 中。
+Each key set to `true` in `auto` turns on that preset; several can be on at once. Agents not listed are configured through
+`agents` (below). The plugin starts the listed command directly, never through `npx`, so it never downloads or runs a second
+copy of a CLI. Apart from `claude` and `codex`, which use separate ACP adapters, each command must already be on the `PATH` of
+the OMP process.
 
-| `auto` 键 | 本地命令与参数 |
+| `auto` key | Command and arguments |
 |---|---|
 | `auggie` | `auggie --acp` |
 | `bob` | `bob acp` |
@@ -55,77 +52,239 @@ omp plugin link "$(pwd)"
 | `opencode` | `opencode acp` |
 | `qwen` | `qwen --acp --experimental-skills` |
 
-Claude Code 与 Codex 的 ACP adapter 需单独安装到 `PATH`，例如：
+The Claude Code and Codex ACP adapters are installed separately, for example:
 
 ```sh
 npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp
 ```
 
-这些预设按 [ACP 官方 Registry](https://agentclientprotocol.com/get-started/registry) 与各项目 CLI 文档整理；并非 Registry 的全部条目。registry 列表持续变化，任意其他支持 ACP 的程序仍可通过 `agents` 自定义配置。
+The presets follow the [ACP registry](https://agentclientprotocol.com/get-started/registry) and each project's CLI docs; they
+are not the whole registry. Any other ACP program can be configured through `agents`.
 
-重启 OMP 后运行 `/model`，选择对应 `acp-<id>` provider 下的模型。ACP Agent 公布的模型选项会被发现并列出；否则显示该 Agent 的默认模型。修改配置后需重启 OMP。
+Restart OMP and open `/model`; pick a model under the matching `acp-<id>` provider. Model options the agent announces are
+discovered and listed; otherwise the agent's default model is shown. Restart OMP after changing the config.
 
-OMP 会持久化模型目录；插件或客户端本机模型元数据更新后若仍显示旧值，运行 `omp models refresh` 强制重新发现模型，再打开 `/model`。
+OMP keeps its model catalog on disk. If old values still show after the plugin or a client's local model metadata changed, run
+`omp models refresh` and open `/model` again.
 
+## Configuration
 
-## 配置项
+Entries in `agents` take these keys:
 
-| 配置 | 默认 | 说明 |
+| Key | Default | Meaning |
 |---|---:|---|
-| `id` | 必填 | 唯一 provider ID，只允许字母、数字、`_`、`-` |
-| `name` | `id` | 模型列表显示名 |
-| `command` | 必填 | ACP 可执行程序 |
-| `args` | `[]` | 命令参数数组；自定义配置替换预设基础参数。CodeBuddy 的运行时默认参数见下文。 |
-| `env` | `{}` | 子进程环境覆盖 |
-| `contextWindow` | `128000` | OMP 的模型上下文窗口元数据 |
-| `maxTokens` | `16384` | OMP 最大输出 token 元数据；ACP 未提供通用方式强制此上限 |
-| `metadataProvider` | 无 | 用于查找 OMP 模型目录元数据的 provider ID；部分自动预设按对应模型命名空间设置 |
-| `modelOverrides` | `{}` | 按 ACP 模型选项 ID 指定模型级 `contextWindow`、`maxTokens` 和 `cost` |
+| `id` | required | Unique provider id: letters, digits, `_` and `-` only |
+| `name` | `id` | Name shown in the model list |
+| `command` | required | The ACP executable |
+| `args` | `[]` | Argument array; replaces the preset's base arguments. CodeBuddy's runtime defaults are described below. |
+| `env` | `{}` | Environment overrides for the child process |
+| `contextWindow` | `128000` | OMP's context window metadata for the model |
+| `maxTokens` | `16384` | OMP's maximum output tokens metadata; ACP has no general way to enforce it |
+| `metadataProvider` | none | Provider id used to look up OMP catalog metadata; some presets set it to the matching namespace |
+| `modelOverrides` | `{}` | Per ACP model option id: `contextWindow`, `maxTokens` and `cost` |
+| `weeklyStopThresholdMs` | `43200000` (12 h) | `claude` only. See "Claude: the weekly limit". `0` always stops on a weekly limit. |
+| `persistentSession` | `false` | `claude` only. Keep one Claude Code session open per OMP session. See "Claude: persistent sessions". |
+| `holdLimitMs` | `3300000` (55 min) | `claude` only. How long a tool call may run while the session waits for it. Minimum `60000`. |
+| `idleTimeoutMs` | `3600000` (60 min) | `claude` only. How long an idle persistent session stays open. |
 
-`command` 与 `args` 以无 shell 方式启动。ACP 子进程继承 OMP 环境变量，`env` 可覆盖变量。`agents` 可配置多个 ACP，各自使用独立的 `id`、命令和选项。
+An entry whose `id` matches a preset inherits the preset's command, arguments and Claude-specific behavior, so
+`{ "id": "claude", "persistentSession": true }` is enough to turn persistent sessions on. The last four keys are rejected on
+any other agent.
 
-CodeBuddy 自动预设的基础参数是 `codebuddy --acp`。启动时：
+`command` and `args` are started without a shell. The ACP child inherits OMP's environment, and `env` overrides variables.
+Each agent registers under its own OMP API name, `omp-acp-agent-<id>`, which shows in OMP's session records. (Upstream used one
+name for all agents; OMP keeps one stream function per API name, so the last agent registered served every `acp-*` model.)
+`agents` can hold several ACP agents, each with its own `id`, command and options.
 
-- `args` 未包含 `--tools`、`--allowedTools` 或 `--disallowedTools` 时，插件追加 `--tools ""`。本机 `codebuddy --help` 说明该参数用于限制内建工具。
-- 未显式指定 `--system-prompt` 或 `--system-prompt-file` 时，插件将 OMP system prompt 和工具策略写入权限为 `0600` 的临时文件，并通过 `--system-prompt-file` 传入；子进程退出后删除。
-- OMP 工具通过 ACP `session/new` 的 MCP server 单独传入。
+CodeBuddy's preset arguments are `codebuddy --acp`. At startup:
 
-自定义 `args` 中显式指定 `--tools`、`--allowedTools` 或 `--disallowedTools` 时，插件不再追加 `--tools ""`；显式指定 system prompt 参数时，插件不注入 OMP prompt file。自定义参数仍需保留 ACP 启动参数。
-如果 Agent 发起 ACP 权限请求，插件会自动选择 `allow_once`，不会弹出 OMP 审批框。
+- If `args` has none of `--tools`, `--allowedTools` or `--disallowedTools`, the plugin adds `--tools ""`, which `codebuddy
+  --help` describes as restricting the built-in tools.
+- If no `--system-prompt` or `--system-prompt-file` is given, the plugin writes OMP's system prompt and tool policy to a
+  temporary file with mode `0600`, passes it with `--system-prompt-file`, and deletes it when the process exits.
+- OMP's tools are passed separately as an MCP server in ACP `session/new`.
 
+With an explicit tool policy argument the plugin adds no `--tools ""`; with an explicit system prompt argument it injects no
+prompt file. Custom arguments must still include the ACP startup arguments.
 
-只运行可信的 ACP 程序：子进程会继承 OMP 环境中的凭据，系统提示和对话历史会发送给该程序及其后端。出错时，客户端 stderr 的末尾也可能出现在 OMP 错误记录中；分享日志前请检查敏感信息。不要将包含凭据的本地配置提交到仓库。
+When an agent sends an ACP permission request, the plugin picks `allow_once` without showing an OMP approval prompt. On the
+`claude` persistent path, only calls to OMP's bridged tools are approved; everything else is rejected.
 
-## 能力与边界
+Run only trusted ACP programs: the child inherits the credentials in OMP's environment, and the system prompt and conversation
+are sent to the program and its backend. On errors, the tail of the client's stderr can appear in OMP's error records and in
+the plugin's session logs; check for sensitive data before sharing them. Don't commit local configs that contain credentials.
 
-- ACP 没有通用参数可隐藏 Agent 自带工具。CodeBuddy CLI 的 `--tools` 用于限制内建工具；插件在未显式设置 `--tools`、`--allowedTools` 或 `--disallowedTools` 时传入空值。OMP 工具通过 ACP `session/new` 单独传入。
-- 对其他 ACP，插件不追加未经验证的客户端专用参数，因此其自带工具仍可能可用。Agent 发起 ACP 权限请求时，插件优先选择 `allow_once`；没有该选项则返回 `cancelled`，不会弹出 OMP 审批框。
-- OpenCode 的 `permissions` 用于执行授权；文档未承诺它能从模型请求中隐藏工具，因此插件不将它用作工具过滤开关。
-- OMP 的 `context.tools` 会通过 ACP `session/new` 的 `mcpServers` 暴露给 Agent：优先使用 Agent 声明支持的 Streamable HTTP MCP，否则使用 stdio MCP。Agent 调用该 MCP 工具后，插件将请求转换为 OMP 原生 `toolCall`，由 OMP 执行；工具结果在 OMP 后续轮次中返回给 Agent。只有 OMP 当前轮次实际提供的工具可被调用；Agent 必须支持并实际调用 MCP，单靠提示词不能把文本伪工具调用变成执行。
-- 自动批准不是沙箱。Agent 仍可能使用客户端未禁用、且不需要 ACP 权限请求的工具；MCP 或插件工具也可能仍可用。CodeBuddy 在未显式配置工具策略参数时传入 `--tools ""`，其他 ACP 仍可能保留原生工具。只运行可信 ACP 程序，并使用客户端或操作系统提供的隔离能力。
-- ACP 没有通用 system prompt 字段。CodeBuddy CLI 提供 `--system-prompt-file`，插件会尝试通过它传入 OMP system prompt；其他 Agent 则收到把 OMP 系统指令与对话历史合并后的 ACP user prompt。
-- 验证限制：本机真实 CodeBuddy ACP smoke 返回 `ACP agent refused the prompt`，未能端到端确认 system prompt 覆盖及禁用内建工具后的 OMP MCP 调用。另一次独立的 `codebuddy --print` 返回 HTTP 429；这与 ACP refusal 是分开的观察，原因尚未确认。
-- ACP stable v1 的 `usage_update` 可报告当前上下文 token 数、窗口大小和可选的累计费用。Agent 发出该更新时，插件会记录实际窗口供后续模型刷新使用，并将报告的 USD/credits 费用写入本轮 usage；协议未提供输入/输出 token 费用拆分。
-- `contextWindow` 与 `maxTokens` 是 OMP 模型元数据，不会强制 ACP 后端使用对应限制；ACP `usage_update` 提供的窗口大小是本次会话的运行时观测值，`maxTokens` 则从客户端本机模型元数据、OMP catalog 或手动配置获取。
+## Capabilities and limits
 
-模型列表由 ACP `session/new` 的 model 选项动态提供。自动预设中的 `metadataProvider` 只标识 OMP catalog 的 provider namespace，不保存模型窗口等静态值；自定义 Agent 也可显式配置它。优先级为：`contextWindow`：手动覆盖 > ACP `usage_update` 实测窗口 > 对应客户端本机模型元数据 > OMP catalog > 通用默认值；`maxTokens`：手动覆盖 > 客户端本机模型元数据 > OMP catalog > 通用默认值；费用：手动覆盖 > 客户端本机模型元数据 > OMP catalog > `0`（未知）。CodeBuddy/Kiro 等 credits 不是 USD/token，不会换算成 OMP 成本。
+- ACP has no general parameter to hide an agent's built-in tools. Only CodeBuddy (through `--tools ""`) and `claude` on the
+  persistent path (through Claude Code's own options, below) have their built-in tools turned off; other agents may keep them.
+- OMP's `context.tools` are exposed to the agent as an MCP server in ACP `session/new`: Streamable HTTP when the agent declares
+  support, stdio otherwise. When the agent calls one, the plugin turns it into a native OMP `toolCall` that OMP runs. On the
+  one-shot path, the result goes back to the agent on OMP's next turn, as replayed history; on the `claude` persistent path, it
+  is returned to the same waiting call. Only tools OMP offers in the current turn can be called, and the agent must support and
+  actually call MCP; a prompt alone can't turn a text pseudo tool call into execution.
+- Auto-approval is not a sandbox. An agent can still use tools that aren't turned off and need no ACP permission request; MCP
+  or plugin tools may also remain. Use the isolation your client or operating system offers.
+- ACP has no general system prompt field. CodeBuddy gets OMP's system prompt through `--system-prompt-file`, and `claude` on
+  the persistent path through `claude-agent-acp`'s `_meta.systemPrompt`. Other agents get OMP's system instructions merged with
+  the conversation into the ACP user prompt.
+- ACP v1's `usage_update` reports the current context token count, the window size and an optional running cost. The plugin
+  records the window for later model refreshes and writes a reported USD/credits cost into the turn's usage; ACP has no
+  input/output split of that cost. For `claude`, token counts and cost come from the prompt response instead (see below).
+- `contextWindow` and `maxTokens` are OMP model metadata and don't force any limit on the ACP backend. The window from
+  `usage_update` is a runtime observation of this session; `maxTokens` comes from the client's local model metadata, the OMP
+  catalog or manual config.
 
-ACP `usage_update` 的累计费用是本轮实际会话费用，不是每 token 单价；Agent 未报告时无法仅从 ACP 协议推导实际费用。若未匹配到目录或手动价格，零值仅表示未知，不代表免费。
+The model list comes from the model option of ACP `session/new`. A preset's `metadataProvider` only names the OMP catalog
+namespace; it holds no static window values. Custom agents may set it too. Precedence:
 
-不按 CLI 名称给所有模型写同一个窗口值：同一 Agent 可切换不同模型、账号或代理后端。插件优先读取客户端公开的本机模型限制；没有可信来源时再按模型 ID/provider namespace 查询 OMP catalog，或使用手动 `modelOverrides`。官方 API 即使提供模型元数据，也可能要求与 CLI 不同的 API 凭证或只覆盖特定后端，例如 [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list) 与 [Gemini Models API](https://ai.google.dev/api/models)；插件不会擅自读取 CLI 凭证。
+- `contextWindow`: manual override > `usage_update` observed window > the client's local model metadata > OMP catalog > default
+- `maxTokens`: manual override > the client's local model metadata > OMP catalog > default
+- cost: manual override > the client's local model metadata > OMP catalog > `0` (unknown)
 
-## 客户端本机模型元数据
+CodeBuddy and Kiro credits are not USD per token and are not converted into OMP cost. A `usage_update` cost is the session's
+actual running cost, not a per-token price; without one, ACP gives no way to derive it. A zero cost means unknown, not free.
 
-CodeBuddy 的窗口和输出上限从本机 Product Configuration 缓存读取：默认目录为 `~/.codebuddy/local_storage`，设置 `CODEBUDDY_CONFIG_DIR` 时改读该目录下的 `local_storage`。插件扫描哈希化的 `entry_*.info` 文件并选择最新有效快照，只提取模型 ID、`maxInputTokens`/`maxAllowedSize` 和 `maxOutputTokens`。**不再保留 CodeBuddy 静态模型限制**；缓存缺失或不含该模型时，回退到 OMP catalog、通用默认值或手动 `modelOverrides`。credits 不转换成 USD。
+The plugin doesn't give every model of one CLI the same window: one agent can switch models, accounts or proxy backends. It
+reads limits the client publishes locally first, then the OMP catalog by model id and namespace, then `modelOverrides`. It never
+reads CLI credentials to query an official models API.
 
-OpenCode 的模型目录来自其本机 models.dev 缓存：`$XDG_CACHE_HOME/opencode/models.json`，默认是 `~/.cache/opencode/models.json`。插件读取模型的 `limit.context`、`limit.output` 和 `cost` 字段，并叠加 OpenCode 配置中的 `providers.<provider>.models.<id>.limit`（支持 JSON/JSONC、`OPENCODE_CONFIG` 和 `OPENCODE_CONFIG_CONTENT`）。详见 [OpenCode 模型配置](https://opencode.ai/docs/models/) 与 [配置路径](https://opencode.ai/docs/config/)。
+## Client-local model metadata
 
-ACP 标准提供动态模型选项和可选的 `usage_update`，但没有统一的最大上下文/输出限制字段；`usage_update` 报告的是运行时用量，不等于模型能力声明。其他 ACP 继续通过 OMP catalog 的 provider namespace 映射或手动 `modelOverrides` 获取元数据；目前没有可通用读取的本机限制文件格式。
+CodeBuddy's window and output limits come from its local Product Configuration cache: `~/.codebuddy/local_storage` by default,
+or `local_storage` under `CODEBUDDY_CONFIG_DIR`. The plugin scans the hashed `entry_*.info` files, picks the newest valid
+snapshot, and reads only the model id, `maxInputTokens`/`maxAllowedSize` and `maxOutputTokens`. There are no static CodeBuddy
+limits; when the cache is missing or lacks the model, the OMP catalog, the defaults or `modelOverrides` apply.
 
+OpenCode's catalog comes from its local models.dev cache: `$XDG_CACHE_HOME/opencode/models.json`, by default
+`~/.cache/opencode/models.json`. The plugin reads `limit.context`, `limit.output` and `cost`, and layers on
+`providers.<provider>.models.<id>.limit` from OpenCode's config (JSON or JSONC, `OPENCODE_CONFIG` and
+`OPENCODE_CONFIG_CONTENT`). See [OpenCode models](https://opencode.ai/docs/models/) and [config paths](https://opencode.ai/docs/config/).
 
-## 验证
+Other agents get metadata from the OMP catalog namespace or from `modelOverrides`.
+
+## Claude: usage and cost
+
+For `claude`, each response's token counts (input, output, cache read, cache write) come from the ACP prompt response, and the
+cost is computed from them with the model's prices from the OMP catalog or `modelOverrides`. On a Claude subscription, this
+cost is what the same tokens would cost at API prices, not money spent. The context size shown in OMP comes from
+`usage_update`.
+
+## Claude: usage limits
+
+When Claude Code stops because of a usage limit, the plugin recognizes Claude's limit texts (the 5-hour session limit, the
+weekly limit, per-model limits, and the generic usage limit) and reports the failure to OMP as a usage limit with HTTP status
+429 and a `retry-after-ms` hint taken from the reset time in the text. OMP's retry and fallback logic then handles it like any
+provider's rate limit: it waits for short resets, and with automatic fallback on, switches to the configured fallback model and
+back once the limit resets. Overload errors (`529`) and other failures are not reported as limits.
+
+The plugin also tells Claude Code not to wait out the limit on its own (`autoContinueAtUsageLimit: false`), so the decision
+stays with OMP.
+
+Every verdict, limit or not, is written to the OMP session's log (see "Logs").
+
+### Fallback configuration in OMP
+
+In `~/.omp/agent/config.yml`:
+
+```yaml
+retry:
+  modelFallback: false            # switch by hand by default; turn on in OMP's settings (Model tab) for long or unattended runs
+  fallbackOn: usage-limit         # required, see below
+  fallbackRevertPolicy: cooldown-expiry
+  maxDelayMs: 600000              # the longest wait OMP sits out instead of switching
+  fallbackChains:                 # example model ids; use the ones `/model` lists
+    acp-claude/opus: [openrouter/anthropic/claude-opus-5.5]
+    acp-claude/sonnet: [openrouter/anthropic/claude-sonnet-5.5]
+```
+
+- `retry.fallbackOn` must be `usage-limit`. Under OMP's default, `any`, overload errors also switch to the (possibly paid)
+  fallback, and the weekly stop below doesn't stop.
+- To fall back to Kiro, name `acp-kiro/...`, never `kiro/...`: `kiro/...` is OMP's native provider, which calls Kiro's API
+  directly.
+- Put a spend cap on the fallback provider's side (an OpenRouter key limit, for example).
+
+### Claude: the weekly limit
+
+A weekly limit can reset days away. Falling back for that long can cost a lot, so when a weekly limit resets more than
+`weeklyStopThresholdMs` away (12 hours by default), the plugin stops instead: the error is not reported as a usage limit, OMP
+does not switch, and the message reads "Claude's weekly allowance is used up until <time>. Stopped instead of switching to the
+fallback ... Use /model to continue on another model." It is also shown as an error notice. A weekly limit closer than the
+threshold is reported like any other limit. Set `weeklyStopThresholdMs: 0` to always stop on a weekly limit.
+
+## Claude: persistent sessions
+
+By default every OMP request starts a fresh Claude Code process and replays the conversation into it. With
+`persistentSession: true`, the plugin instead keeps one Claude Code session open per OMP session, so Claude's prompt cache stays
+warm and each request sends only what is new.
+
+It applies to every OMP session's requests that offer tools, subagents included: an OMP subagent is a separate OMP session,
+so it gets its own Claude Code session and never touches the main one. OMP's side requests, which carry a parent session id
+(composer predictions, for example), and requests without tools take the one-shot path, as before.
+
+On the persistent path:
+
+- **Claude works only through OMP's tools and context.** Claude Code's built-in tools (Bash, Read, Edit, Task and the rest) are
+  off, so subagents are OMP's, not Claude Code's. Also off: Claude Code's auto-compaction (OMP's compaction manages the context),
+  its settings files, MCP servers from `~/.claude.json` or a project, claude.ai connectors, auto memory, CLAUDE.md files and
+  bundled skills. OMP's system prompt replaces Claude Code's. Claude Code still adds two things of its own: a reminder with the
+  account's email address, and a short environment block (working directory, OS, model, date).
+- **Tool calls are held.** When Claude calls an OMP tool, the call stays open while OMP runs the tool, and the result is returned
+  to the same run. A call open longer than `holdLimitMs` (55 minutes) is failed and the Claude Code process is stopped; the next
+  request starts a new session with the conversation replayed, including the tool's result.
+- **Reseeds.** The plugin starts a new session, with the conversation replayed, when it can't continue the open one: first use,
+  the process died, the last run failed or was stopped, the model, system prompt or tool list changed, or the conversation no
+  longer matches what the session has seen (after OMP compacts, for example). Each reseed and its reason is logged.
+- **Idle sessions close.** A session that has served one message (a subagent's task, a one-off question) closes after 5 minutes
+  idle; after that, after `idleTimeoutMs`. Tool results don't count as messages. At most 2 sessions per agent are open at
+  once; a third closes the least recently used idle one, or, when both are busy, the request takes the one-shot path.
+- **Stalls.** A run that sends nothing for OMP's stream idle timeout (`PI_STREAM_IDLE_TIMEOUT_MS`) is cancelled with "ACP
+  provider: no update from the agent for <n> minutes". A held tool call doesn't count as a stall.
+
+A held call is answered in the same run, so Claude's prompt cache is reused: after the first message, most of each request is
+read from the cache instead of being sent again, which is both faster and cheaper than the one-shot path.
+
+## Claude: OMP features that send extra requests
+
+Every request to `acp-claude` is a Claude Code run that uses your Claude allowance. Some OMP features send requests of their
+own to the session's model:
+
+- **Composer predictions** (`/settings`, Interaction tab, "Composer Predictions"; on by default). After every turn, OMP asks the
+  session's model to guess your next message and shows it as ghost text. With Claude as the session's model, that is a second
+  full Claude Code run per turn, replaying the whole conversation. Turn it off unless you use the ghost text; OMP has no setting
+  that sends predictions to another model.
+- **Advisor** (`advisor.enabled`, off by default). A second model reviews each turn. Assign a cheap model to the `advisor` role,
+  not an `acp-claude` model, or every review is another Claude run.
+
+## Which Claude Code runs
+
+`claude-agent-acp` runs the Claude Code bundled with it. An inherited `CLAUDE_CODE_EXECUTABLE` is ignored, so a variable set for
+another tool doesn't change which Claude Code runs. The bundled one (2.1.83 in `claude-agent-acp` 0.23.1) offers only older
+models, so you will usually want your native install instead. Set it in the agent's `env`, then run `omp models refresh` so
+`/model` lists its models:
+
+```json
+{ "agents": [{ "id": "claude", "env": { "CLAUDE_CODE_EXECUTABLE": "/home/you/.local/bin/claude" } }] }
+```
+
+The limit texts the plugin recognizes were written against Claude Code 2.1.83 (bundled with `claude-agent-acp` 0.23.1) and the
+native 2.1.x texts; another version may word them differently, and then a limit is reported as an ordinary error. Whether a
+given Claude Code honors `autoContinueAtUsageLimit: false` is also version-dependent.
+
+## Logs
+
+The plugin writes one JSON-lines log per OMP session and agent to `~/.omp/agent/logs/acp-provider/<session>-<agent>.log`
+(mode `0600`, folder `0700`), and deletes logs older than 7 days. It records limit verdicts, Claude Code's stderr on the
+persistent path, reseeds and their reasons, held calls, permission requests, and stalls. For `claude`, each request also gets a
+`request` line with hashes and counts only (number of messages and tools, hashes of the system prompt and tool list, whether it
+is a side request), never prompt text: it shows why a persistent session reseeded. The logs contain error texts and stderr;
+check them before sharing.
+
+## Verification
 
 ```sh
 bun test
 bun run typecheck
 ```
+
+The tests need a Bun that has `Bun.JSONC` (1.4.5 passes; 1.2.21 lacks it and fails two OpenCode JSONC tests).

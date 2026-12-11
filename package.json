@@ -1,10 +1,10 @@
 {
   "name": "omp-acp-provider",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Configure ACP agents as Oh My Pi model providers",
   "type": "module",
-  "files": ["index.ts", "mcp-bridge.js"],
+  "files": ["index.ts", "mcp-bridge.js", "src/", "CHANGELOG.md"],
   "keywords": ["omp", "omp-package", "acp", "provider"],
   "scripts": {
     "test": "bun test",
@@ -12,10 +12,11 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.4.0",
-    "@oh-my-pi/pi-ai": "*"
+    "@oh-my-pi/pi-ai": "^19",
+    "@oh-my-pi/pi-catalog": "^19"
   },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "*",
+    "@oh-my-pi/pi-coding-agent": "^19",
     "@types/bun": "latest",
     "typescript": "latest"
   },
