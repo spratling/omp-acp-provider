@@ -84,6 +84,8 @@ export class SessionHost implements ProviderSessionState {
   state: HostState = "closed";
   readonly ledger: HostLedger = {};
   requests = 0;
+  /** Requests that carry new input (last message not a tool result): the author's messages. */
+  turns = 0;
   lastUsed = 0;
 
   #options: SessionHostOptions;
@@ -145,6 +147,7 @@ export class SessionHost implements ProviderSessionState {
     this.lastUsed = Date.now();
     this.#clearIdleTimer();
     const messages = context.messages as Message[];
+    if ((messages.at(-1) as { role?: string } | undefined)?.role !== "toolResult") this.turns += 1;
     const selected = selectedModelOf(this.#options.agent, model.id);
     this.#observedModelId = selected ?? this.#options.agent.id;
     let outcomeWaiter = Promise.withResolvers<Outcome>();
@@ -637,7 +640,8 @@ export class SessionHost implements ProviderSessionState {
   #armIdleTimer(): void {
     this.#clearIdleTimer();
     if (this.#closed || this.busy) return;
-    const ms = this.requests >= 2 ? this.#options.idleTimeoutMs : (this.#options.firstRequestIdleMs ?? FIRST_REQUEST_IDLE_MS);
+    // A host that served one message (a subagent's task, a one-off question) closes sooner.
+    const ms = this.turns >= 2 ? this.#options.idleTimeoutMs : (this.#options.firstRequestIdleMs ?? FIRST_REQUEST_IDLE_MS);
     this.#idleTimer = setTimeout(() => {
       this.#options.log.write("idle-close", { idleMs: ms });
       this.close();

@@ -359,6 +359,18 @@ describe("SessionHost", () => {
     expect((await request(idle, [user("a")])).message.errorMessage).toBe(CLOSED_ERROR);
   });
 
+  test("tool-result requests don't count as messages for the idle timer", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "read", arguments: {} } }, { text: "done" }] }] },
+      { firstRequestIdleMs: 150, idleTimeoutMs: 60_000 });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    await request(host, [user("a"), first.message, toolResult(call, "x")]);
+    expect(host.requests).toBe(2);
+    await Bun.sleep(350);
+    expect(host.closed).toBe(true);
+  });
+
   test("a host that has served two requests uses idleTimeoutMs", async () => {
     const env = setup({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }] },
       { firstRequestIdleMs: 100, idleTimeoutMs: 600 });
