@@ -9,6 +9,12 @@ upstream's.
 
 - `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
   rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
+- `kiro`: each session runs in the Kiro agent `omp-acp-provider`, which the plugin writes to `~/.kiro/agents/` and whose only
+  tools are OMP's. The log shows `mode-not-locked` when Kiro doesn't offer it.
+
+### Added
+
+- `kiro`: Kiro's usage-limit and overage-limit errors are reported as usage limits, so OMP's fallback switches model.
 
 ## 0.2.0 - 2026-12-11
 

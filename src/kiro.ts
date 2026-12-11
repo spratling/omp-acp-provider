@@ -1,0 +1,120 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { classifyMessage } from "@oh-my-pi/pi-ai/error";
+import { BRIDGE_SERVER_NAME } from "./agent-process";
+
+/**
+ * Kiro-specific parts of the one-shot path: the locked-down Kiro agent the plugin maintains, and
+ * recognition of Kiro's usage-limit errors.
+ */
+
+/** The Kiro agent's name: its file is `~/.kiro/agents/omp-acp-provider.json`, and it is offered as an ACP mode. */
+export const KIRO_AGENT_NAME = "omp-acp-provider";
+
+/**
+ * The fields the plugin owns. Kiro adds its own (`permissions`, `kiroUpgrade`) when it upgrades the file;
+ * those are kept, and only these are compared, so Kiro's additions never cause a rewrite.
+ */
+export function kiroAgentDefinition(): Record<string, unknown> {
+  return {
+    name: KIRO_AGENT_NAME,
+    description: "Managed by the omp-acp-provider OMP plugin for its ACP sessions: only OMP's tools. "
+      + "Not for interactive use. Rewritten when these settings differ; don't edit.",
+    mcpServers: {},
+    tools: [`@${BRIDGE_SERVER_NAME}`],
+    toolAliases: {},
+    allowedTools: [`@${BRIDGE_SERVER_NAME}`],
+    resources: [],
+    toolsSettings: {},
+    includeMcpJson: false,
+    model: null,
+  };
+}
+
+export function kiroAgentsDirectory(home = process.env.HOME || homedir()): string {
+  return join(home, ".kiro", "agents");
+}
+
+/**
+ * Makes sure the Kiro agent file holds the plugin's fields. Writes only when one differs or the file is
+ * missing or unreadable, through a temporary file and a rename. Returns whether it wrote.
+ */
+export function ensureKiroAgentFile(directory = kiroAgentsDirectory()): { written: boolean } {
+  const path = join(directory, `${KIRO_AGENT_NAME}.json`);
+  const wanted = kiroAgentDefinition();
+  let current: Record<string, unknown> | undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) current = parsed as Record<string, unknown>;
+  } catch { /* missing or unreadable: written below */ }
+  if (current && Object.entries(wanted).every(([key, value]) => JSON.stringify(current[key]) === JSON.stringify(value))) {
+    return { written: false };
+  }
+  mkdirSync(directory, { recursive: true });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify({ ...current, ...wanted }, null, 2)}\n`);
+  renameSync(temporary, path);
+  return { written: true };
+}
+
+type SelectOption = { value: string };
+type ConfigOption = { id: string; type?: string; category?: string | null; currentValue?: unknown; options?: unknown };
+
+/** The values a select config option offers, flattening grouped options. */
+export function selectValues(option: ConfigOption | undefined): string[] {
+  if (!option || !Array.isArray(option.options)) return [];
+  return option.options.flatMap((entry: unknown): string[] => {
+    if (typeof entry !== "object" || entry === null) return [];
+    const group = (entry as { options?: unknown }).options;
+    if (Array.isArray(group)) return group.map(item => (item as SelectOption).value).filter(value => typeof value === "string");
+    const value = (entry as SelectOption).value;
+    return typeof value === "string" ? [value] : [];
+  });
+}
+
+/** The session's mode option, when Kiro offers the plugin's agent in it. */
+export function kiroModeOption(configOptions: readonly ConfigOption[] | null | undefined): ConfigOption | undefined {
+  const option = configOptions?.find(entry => entry.type === "select" && (entry.id === "mode" || entry.category === "mode"));
+  return selectValues(option).includes(KIRO_AGENT_NAME) ? option : undefined;
+}
+
+export type KiroLimitVerdict =
+  | { kind: "usage-limit"; period: "hourly" | "daily" | "weekly" | "monthly" | "overage" | "unknown"; text: string }
+  | { kind: "other" };
+
+/**
+ * Classifies a Kiro failure. Kiro answers `session/prompt` with JSON-RPC error -32000 whose `data.errorType`
+ * names the error class (kiro-cli 3.10.2): `UsageLimitReachedError` ("You've reached your monthly usage
+ * limit. ...") and `OverageLimitReachedError` ("You've reached your overage limit."). The credit-rate
+ * throttle (`ClientThrottleError`) is short and retryable, so it is left to OMP.
+ */
+export function classifyKiroFailure(error: unknown): KiroLimitVerdict {
+  if (typeof error !== "object" || error === null) return { kind: "other" };
+  const data = (error as { data?: unknown }).data;
+  const errorType = typeof data === "object" && data !== null ? (data as { errorType?: unknown }).errorType : undefined;
+  const message = (error as { message?: unknown }).message;
+  const text = typeof message === "string" ? message.replace(/^\s*Internal error:?\s*/i, "") : "";
+  if (errorType === "OverageLimitReachedError") return { kind: "usage-limit", period: "overage", text };
+  if (errorType !== "UsageLimitReachedError") return { kind: "other" };
+  const period = /\b(hourly|daily|weekly|monthly)\b/i.exec(text)?.[1]?.toLowerCase();
+  return { kind: "usage-limit", period: (period ?? "unknown") as "hourly" | "daily" | "weekly" | "monthly" | "unknown", text };
+}
+
+type ErrorFields = { errorMessage?: string; errorClassificationMessage?: string; errorStatus?: number; errorId?: number };
+
+/**
+ * Writes a Kiro usage-limit verdict into the message's error fields so OMP classifies it as a usage limit
+ * (and `retry.fallbackOn: usage-limit` switches model). Kiro names no reset time.
+ */
+export function applyKiroLimit(message: ErrorFields, verdict: KiroLimitVerdict): string | undefined {
+  if (verdict.kind !== "usage-limit") return undefined;
+  const label = verdict.period === "unknown" ? "" : ` (${verdict.period} limit)`;
+  const displayText = `Kiro usage limit reached${label}.${verdict.text ? ` ${verdict.text}` : ""}`;
+  delete message.errorId;
+  message.errorStatus = 429;
+  message.errorClassificationMessage = `Kiro usage limit reached${label}.`;
+  message.errorMessage = displayText;
+  classifyMessage(message as Parameters<typeof classifyMessage>[0]);
+  return displayText;
+}

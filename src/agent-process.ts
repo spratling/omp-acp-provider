@@ -110,24 +110,27 @@ export async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSign
   }
 }
 
-/** The prefix of a tool call title for the bridge's tools, as Claude Code names MCP tools. */
-export const BRIDGE_TOOL_TITLE_PREFIX = "mcp__omp-native-tools__";
+/** The MCP server name of OMP's tool bridge, as agents see it. */
+export const BRIDGE_SERVER_NAME = "omp-native-tools";
 
-/**
- * The persistent path's permission policy: approve once a call to the bridge's tools, whose
- * approvals OMP handles itself; deny anything else.
- */
+/** The prefix of a tool call title for the bridge's tools, as Claude Code names MCP tools. */
+export const BRIDGE_TOOL_TITLE_PREFIX = `mcp__${BRIDGE_SERVER_NAME}__`;
+
 /** Kiro's title for a call to the bridge, `@omp-native-tools/<tool>`. */
-export const KIRO_BRIDGE_TITLE_PREFIX = "@omp-native-tools/";
+export const KIRO_BRIDGE_TITLE_PREFIX = `@${BRIDGE_SERVER_NAME}/`;
 
 /** Whether a permission request is for one of OMP's bridged tools, in Claude Code's or Kiro's form. */
 export function isBridgePermission(params: acp.RequestPermissionRequest): boolean {
   const title = params.toolCall.title ?? "";
   if (title.startsWith(BRIDGE_TOOL_TITLE_PREFIX) || title.startsWith(KIRO_BRIDGE_TITLE_PREFIX)) return true;
   const meta = (params.toolCall as { _meta?: { kiro?: { serverName?: unknown } } })._meta;
-  return meta?.kiro?.serverName === "omp-native-tools";
+  return meta?.kiro?.serverName === BRIDGE_SERVER_NAME;
 }
 
+/**
+ * The bridge-only permission policy: approve once a call to the bridge's tools, whose approvals
+ * OMP handles itself; deny anything else.
+ */
 export function allowBridgePermission(params: acp.RequestPermissionRequest): { response: acp.RequestPermissionResponse; allowed: boolean } {
   if (isBridgePermission(params)) {
     const allow = params.options.find(option => option.kind === "allow_once");
