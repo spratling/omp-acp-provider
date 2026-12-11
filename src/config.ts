@@ -53,6 +53,14 @@ export const DEFAULT_MAX_TOKENS = 16_384;
 
 export const API = "omp-acp-agent";
 
+/**
+ * The API name of one agent's provider. OMP keeps one stream function per API name, so agents that
+ * shared one name were all served by the last agent registered.
+ */
+export function apiFor(agentId: string): string {
+  return `${API}-${agentId}`;
+}
+
 export const COST_KEYS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 
 export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" | "command" | "args"> & Partial<AgentConfig>> = {

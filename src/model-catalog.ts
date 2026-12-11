@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { Model as OmpModel } from "@oh-my-pi/pi-ai";
 import type { ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { API, isRecord, type AgentConfig, type Model, type ModelMetadataOverride } from "./config";
+import { apiFor, isRecord, type AgentConfig, type Model, type ModelMetadataOverride } from "./config";
 import { withAcp } from "./agent-process";
 
 export type CatalogModel = OmpModel;
@@ -265,7 +265,7 @@ export function agentModel(agent: AgentConfig, modelId = agent.id, modelName = a
   const modelValue = modelId.startsWith(`${agent.id}/`) ? modelId.slice(agent.id.length + 1) : modelId;
   const override = agent.modelOverrides[modelValue] ?? agent.modelOverrides[modelId];
   return {
-    id: modelId, name: modelName, api: API, provider: `acp-${agent.id}`, baseUrl: `acp://${agent.id}`,
+    id: modelId, name: modelName, api: apiFor(agent.id), provider: `acp-${agent.id}`, baseUrl: `acp://${agent.id}`,
     reasoning: reasoning || catalogModel?.reasoning === true,
     input: ["text"],
     cost: {

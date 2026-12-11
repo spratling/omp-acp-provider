@@ -7,7 +7,7 @@ import {
   AgentRunError, agentEnvironment, allowPermissionRequest, prepareAgentLaunch, shouldUseOmpSystemPrompt, withAcp,
 } from "./src/agent-process";
 import {
-  API, CLAUDE_CODE_SESSION_META, DEFAULT_HOLD_LIMIT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_WEEKLY_STOP_THRESHOLD_MS, agentDirectory, readAgents,
+  CLAUDE_CODE_SESSION_META, apiFor, DEFAULT_HOLD_LIMIT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_WEEKLY_STOP_THRESHOLD_MS, agentDirectory, readAgents,
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
@@ -70,7 +70,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
     const runtimeModels = readAgentRuntimeModelMetadata(agent);
     const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels))];
     pi.registerProvider(`acp-${agent.id}`, {
-      api: API,
+      api: apiFor(agent.id),
       baseUrl: `acp://${agent.id}`,
       apiKey: "acp-agent-managed",
       models: initial,

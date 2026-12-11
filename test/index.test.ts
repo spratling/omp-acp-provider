@@ -479,6 +479,55 @@ describe("ACP provider config and prompt", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("each agent reaches its own process when OMP keeps one stream function per API name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const agentScript = (name: string) => `
+      const readline = require("node:readline");
+      const send = value => process.stdout.write(JSON.stringify(value) + "\\n");
+      readline.createInterface({ input: process.stdin }).on("line", line => {
+        const request = JSON.parse(line);
+        if (!("id" in request) || !("method" in request)) return;
+        if (request.method === "initialize") return send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+        if (request.method === "session/new") return send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "s" } });
+        if (request.method !== "session/prompt") return send({ jsonrpc: "2.0", id: request.id, result: {} });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "${name}" } } } });
+        send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } });
+      });
+    `;
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "first", command: process.execPath, args: ["-e", agentScript("first agent")] },
+        { id: "second", command: process.execPath, args: ["-e", agentScript("second agent")] },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      // OMP's registerCustomApi keeps one stream function per API name; the last one registered wins.
+      const byApi = new Map<string, NonNullable<ProviderConfig["streamSimple"]>>();
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => {
+          registrations.set(name, config);
+          byApi.set(config.api!, config.streamSimple!);
+        },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      for (const [providerName, expected] of [["acp-first", "first agent"], ["acp-second", "second agent"]] as const) {
+        const model = registrations.get(providerName)!.models![0]!;
+        const reply = await byApi.get(model.api!)!(
+          model as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0],
+          { messages: [{ role: "user", content: "hi" }] } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+          { cwd: dir } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+        ).result();
+        expect(reply.content).toEqual([expect.objectContaining({ type: "text", text: expected })]);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("reads persistentSession, holdLimitMs and idleTimeoutMs for claude only", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const path = join(dir, "config.json");
