@@ -293,4 +293,12 @@ export function applyLimitVerdict(message: ErrorFields, verdict: LimitVerdict, o
   return { displayText, stopped: false };
 }
 
+/** A run that ended normally with a usage-limit text as its reply. */
+export class LimitReplyError extends Error {
+  constructor(readonly verdict: LimitVerdict, text: string) {
+    super(text);
+    this.name = "LimitReplyError";
+  }
+}
+
 export const __testing = { LIMIT_PATTERNS, parseResetTime, epochOf };

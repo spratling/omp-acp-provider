@@ -385,7 +385,7 @@ describe("ACP provider config and prompt", () => {
     try {
       writeFileSync(path, JSON.stringify({ auto: { claude: true, codex: true } }));
       const auto = __testing.readAgents(path);
-      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, tokenUsage: true });
+      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, persistentSession: true, tokenUsage: true });
       expect(auto.find(agent => agent.id === "codex")?.capabilities).toBeUndefined();
       writeFileSync(path, JSON.stringify({ agents: [
         { id: "claude", command: "custom-claude-acp" },
@@ -393,7 +393,7 @@ describe("ACP provider config and prompt", () => {
         { id: "constructor", command: "agent" },
       ] }));
       const configured = __testing.readAgents(path);
-      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, tokenUsage: true }, undefined, undefined]);
+      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, persistentSession: true, tokenUsage: true }, undefined, undefined]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -477,6 +477,86 @@ describe("ACP provider config and prompt", () => {
       writeFileSync(path, JSON.stringify({ auto: { kiro: true } }));
       expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBeUndefined();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reads persistentSession, holdLimitMs and idleTimeoutMs for claude only", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    try {
+      writeFileSync(path, JSON.stringify({ auto: { claude: true } }));
+      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: false, holdLimitMs: 3_300_000, idleTimeoutMs: 3_600_000 });
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 }] }));
+      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 });
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", holdLimitMs: 59_999 }] }));
+      expect(() => __testing.readAgents(path)).toThrow("holdLimitMs must be at least 60000");
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", persistentSession: "yes" }] }));
+      expect(() => __testing.readAgents(path)).toThrow("persistentSession must be a boolean");
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", idleTimeoutMs: 0 }] }));
+      expect(() => __testing.readAgents(path)).toThrow("idleTimeoutMs");
+      for (const key of ["persistentSession", "holdLimitMs", "idleTimeoutMs"]) {
+        writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", command: "kiro-cli", [key]: key === "persistentSession" ? true : 600_000 }] }));
+        expect(() => __testing.readAgents(path)).toThrow(`${key} is only supported for agents with persistent sessions`);
+      }
+      writeFileSync(path, JSON.stringify({ auto: { kiro: true } }));
+      expect(__testing.readAgents(path)[0]?.persistentSession).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("uses the persistent path only for a main-session request with tools", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const recordPath = join(dir, "record.jsonl");
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, prompts: [
+      { actions: [{ call: { name: "read", arguments: { path: "x" } }, echo: true }] },
+      { actions: [{ text: "side answer" }] },
+      { actions: [{ text: "no tools answer" }] },
+    ] }));
+    const fakeAgent = join(import.meta.dir, "fixtures", "fake-acp-agent.ts");
+    const state = new Map();
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "claude", command: process.execPath, args: [fakeAgent, scriptPath], persistentSession: true },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const provider = registrations.get("acp-claude")!;
+      const model = provider.models![0] as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0];
+      const tool = { name: "read", description: "Read", parameters: { type: "object", properties: {} } };
+      const run = (messages: unknown[], options: Record<string, unknown>, tools: unknown[] = [tool]) => provider.streamSimple!(model,
+        { systemPrompt: ["rules"], messages, tools } as unknown as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+        { cwd: dir, sessionId: "main", providerSessionState: state, ...options } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+      ).result();
+
+      const history: unknown[] = [{ role: "user", content: "read x", timestamp: 1 }];
+      const held = await run(history, {});
+      expect(held.stopReason).toBe("toolUse");
+      expect(state.size).toBe(1);
+      const side = await run([{ role: "user", content: "side", timestamp: 2 }], { parentSessionId: "main" });
+      expect(side.content).toEqual([expect.objectContaining({ type: "text", text: "side answer" })]);
+      const noTools = await run([{ role: "user", content: "plain", timestamp: 3 }], { sessionId: "other" }, []);
+      expect(noTools.content).toEqual([expect.objectContaining({ type: "text", text: "no tools answer" })]);
+      expect(state.size).toBe(1);
+      const call = held.content.find(part => part.type === "toolCall") as { id: string; name: string };
+      history.push(held, { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "file x" }], isError: false, timestamp: 4 });
+      const resumed = await run(history, {});
+      expect(resumed.content).toEqual([expect.objectContaining({ type: "text", text: "result: file x" })]);
+      const events = readFileSync(join(dir, "logs", "acp-provider", "main-claude.log"), "utf8").trimEnd().split("\n")
+        .map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(events.some(entry => entry.event === "side-request" && entry.parentSessionId === "main")).toBe(true);
+      for (const host of state.values()) host.close();
+      expect(state.size).toBe(0);
+    } finally {
+      for (const host of state.values()) host.close();
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      await Bun.sleep(50);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("removes an inherited CLAUDE_CODE_EXECUTABLE for claude unless its env sets one", () => {

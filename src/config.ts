@@ -12,6 +12,8 @@ export type ModelMetadataOverride = {
 export type PresetCapabilities = {
   /** The agent is Claude Code, whose usage-limit texts `src/limit-classifier.ts` recognizes. */
   limitRecognition?: boolean;
+  /** The agent can keep one ACP session open across OMP's requests, with held tool calls. */
+  persistentSession?: boolean;
   /** The agent reports a run's token counts in `PromptResponse.usage`. */
   tokenUsage?: boolean;
 };
@@ -31,6 +33,12 @@ export type AgentConfig = {
   unsetEnv?: string[];
   /** Set only for agents with `limitRecognition`. */
   weeklyStopThresholdMs?: number;
+  /** Keep one ACP session open per OMP session (stage 3). Default false. */
+  persistentSession?: boolean;
+  /** How long a held tool call may stay open. Set only for agents with `persistentSession`. */
+  holdLimitMs?: number;
+  /** How long an idle persistent session stays open. Set only for agents with `persistentSession`. */
+  idleTimeoutMs?: number;
 };
 
 export type Model = {
@@ -51,7 +59,7 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   auggie: { id: "auggie", name: "Auggie", command: "auggie", args: ["--acp"], env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" } },
   bob: { id: "bob", name: "IBM Bob", command: "bob", args: ["acp"] },
   claude: { id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic",
-    capabilities: { limitRecognition: true, tokenUsage: true }, unsetEnv: ["CLAUDE_CODE_EXECUTABLE"] },
+    capabilities: { limitRecognition: true, persistentSession: true, tokenUsage: true }, unsetEnv: ["CLAUDE_CODE_EXECUTABLE"] },
   cline: { id: "cline", name: "Cline", command: "cline", args: ["--acp"] },
   codebuddy: { id: "codebuddy", name: "CodeBuddy", command: "codebuddy", args: ["--acp"], metadataProvider: "codebuddy" },
   codex: { id: "codex", name: "Codex", command: "codex-acp", args: [], metadataProvider: "openai" },
@@ -69,6 +77,12 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
 
 /** A weekly limit whose reset is further away than this stops the run instead of falling back. */
 export const DEFAULT_WEEKLY_STOP_THRESHOLD_MS = 12 * 60 * 60 * 1000;
+/** Default hold limit: 55 minutes, below the 1-hour prompt cache. Check 0.7 may lower it. */
+export const DEFAULT_HOLD_LIMIT_MS = 55 * 60 * 1000;
+/** A shorter hold would end most tool calls in a reseed. */
+export const MIN_HOLD_LIMIT_MS = 60 * 1000;
+/** Default idle timeout: the assumed 1-hour prompt cache lifetime, until check 0.13 measures it. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 
 /** Passed at `session/new` to Claude Code, so a usage limit fails the prompt instead of waiting. */
 export const CLAUDE_CODE_SESSION_META = { claudeCode: { options: { settings: { autoContinueAtUsageLimit: false } } } };
@@ -151,6 +165,9 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
         ...(preset.capabilities ? { capabilities: { ...preset.capabilities } } : {}),
         ...(preset.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
         ...(preset.capabilities?.limitRecognition ? { weeklyStopThresholdMs: DEFAULT_WEEKLY_STOP_THRESHOLD_MS } : {}),
+        ...(preset.capabilities?.persistentSession
+          ? { persistentSession: false, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
+          : {}),
       });
     }
   }
@@ -183,6 +200,26 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
     if (entry.weeklyStopThresholdMs !== undefined && !presetCapabilities?.limitRecognition) {
       throw new Error(`${label}.weeklyStopThresholdMs is only supported for agents with usage-limit recognition (claude)`);
     }
+    for (const key of ["persistentSession", "holdLimitMs", "idleTimeoutMs"] as const) {
+      if (entry[key] !== undefined && !presetCapabilities?.persistentSession) {
+        throw new Error(`${label}.${key} is only supported for agents with persistent sessions (claude)`);
+      }
+    }
+    if (entry.persistentSession !== undefined && typeof entry.persistentSession !== "boolean") {
+      throw new Error(`${label}.persistentSession must be a boolean`);
+    }
+    const holdLimitMs = presetCapabilities?.persistentSession
+      ? positiveInteger(entry.holdLimitMs, previous?.holdLimitMs ?? DEFAULT_HOLD_LIMIT_MS, `${label}.holdLimitMs`)
+      : undefined;
+    if (holdLimitMs !== undefined && holdLimitMs < MIN_HOLD_LIMIT_MS) {
+      throw new Error(`${label}.holdLimitMs must be at least ${MIN_HOLD_LIMIT_MS}`);
+    }
+    const idleTimeoutMs = presetCapabilities?.persistentSession
+      ? positiveInteger(entry.idleTimeoutMs, previous?.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS, `${label}.idleTimeoutMs`)
+      : undefined;
+    const persistentSession = presetCapabilities?.persistentSession
+      ? (entry.persistentSession as boolean | undefined) ?? previous?.persistentSession ?? false
+      : undefined;
     const weeklyStopThresholdMs = presetCapabilities?.limitRecognition
       ? nonNegativeInteger(entry.weeklyStopThresholdMs, previous?.weeklyStopThresholdMs ?? DEFAULT_WEEKLY_STOP_THRESHOLD_MS, `${label}.weeklyStopThresholdMs`)
       : undefined;
@@ -198,6 +235,7 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
       ...(presetCapabilities ? { capabilities: { ...presetCapabilities } } : {}),
       ...(preset?.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
       ...(weeklyStopThresholdMs === undefined ? {} : { weeklyStopThresholdMs }),
+      ...(persistentSession === undefined ? {} : { persistentSession, holdLimitMs, idleTimeoutMs }),
       ...(typeof metadataProvider === "string" ? { metadataProvider } : {}),
     });
   }

@@ -1,0 +1,223 @@
+/**
+ * A scripted fake ACP agent, run as `bun test/fixtures/fake-acp-agent.ts <script.json>`.
+ *
+ * Each `session/prompt` takes the next entry of `prompts` (shared by every process started with the
+ * same script, through a counter file next to the record file) and runs its actions. Every message
+ * the agent receives, and what it saw of tool results, cancels and permissions, is appended to
+ * `record` as JSON lines, so tests can check what the plugin sent.
+ */
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+type ToolCallSpec = { name: string; arguments?: Record<string, unknown>; progressToken?: string };
+type Action =
+  | { text: string }
+  | { thought: string }
+  | { usageUpdate: { used: number; size?: number } }
+  | { call: ToolCallSpec; echo?: boolean }
+  | { calls: ToolCallSpec[]; echo?: boolean }
+  | { startCall: ToolCallSpec }
+  | { awaitCalls: true; echo?: boolean }
+  | { toolNotice: { title: string; toolName?: string } }
+  | { permission: { title: string } }
+  | { sleep: number }
+  | { wait: true }
+  | { exit: number }
+  | { error: { message: string; code?: number; data?: unknown } }
+  | { end: { stopReason?: string; usage?: Record<string, number> } };
+type Script = {
+  record: string;
+  prompts: { actions: Action[] }[];
+  /** Fails every prompt with this error until the given time. */
+  failUntil?: { until: number; message: string; data?: unknown };
+  refuseConcurrentPrompt?: boolean;
+  ignoreCancel?: boolean;
+};
+
+const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
+const counterPath = `${script.record}.counter`;
+const record = (entry: Record<string, unknown>) => appendFileSync(script.record, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
+const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
+let nextId = 1;
+const pendingClientRequests = new Map<number, (result: unknown) => void>();
+let sessionCounter = 0;
+let mcp: { url: string; headers: Record<string, string> } | undefined;
+let mcpInitialized = false;
+
+function takePromptIndex(): number {
+  const index = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) : 0;
+  writeFileSync(counterPath, String(index + 1));
+  return index;
+}
+
+function update(sessionId: string, value: Record<string, unknown>) {
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: value } });
+}
+
+function requestClient(method: string, params: unknown): Promise<unknown> {
+  const id = nextId++;
+  send({ jsonrpc: "2.0", id: `agent-${id}`, method, params });
+  return new Promise(resolve => pendingClientRequests.set(id, resolve));
+}
+
+async function mcpPost(body: unknown, signal?: AbortSignal): Promise<{ messages: Record<string, unknown>[] }> {
+  const response = await fetch(mcp!.url, {
+    method: "POST",
+    headers: { ...mcp!.headers, accept: "application/json, text/event-stream", "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (response.status === 202) return { messages: [] };
+  const text = await response.text();
+  if (!(response.headers.get("content-type") ?? "").includes("event-stream")) return { messages: text ? [JSON.parse(text)] : [] };
+  const messages: Record<string, unknown>[] = [];
+  for (const line of text.split("\n")) if (line.startsWith("data: ")) messages.push(JSON.parse(line.slice(6)));
+  return { messages };
+}
+
+async function callTool(spec: ToolCallSpec, signal: AbortSignal): Promise<string> {
+  if (!mcp) throw new Error("no MCP server");
+  if (!mcpInitialized) {
+    await mcpPost({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } } });
+    mcpInitialized = true;
+  }
+  const id = `call-${nextId++}`;
+  const { messages } = await mcpPost({
+    jsonrpc: "2.0", id, method: "tools/call",
+    params: { name: spec.name, arguments: spec.arguments ?? {}, ...(spec.progressToken ? { _meta: { progressToken: spec.progressToken } } : {}) },
+  }, signal);
+  const progress = messages.filter(message => message.method === "notifications/progress").length;
+  const final = messages.find(message => message.id === id) as { result?: { content?: { type: string; text?: string }[]; isError?: boolean } } | undefined;
+  const text = (final?.result?.content ?? []).map(part => part.text ?? `[${part.type}]`).join("");
+  record({ event: "toolResult", name: spec.name, text, isError: final?.result?.isError === true, progress });
+  return text;
+}
+
+type ActivePrompt = { id: unknown; sessionId: string; controller: AbortController; handedOver: boolean; cancelled: boolean };
+let active: ActivePrompt | undefined;
+const queuedPrompts: { id: unknown; sessionId: string }[] = [];
+
+async function runPrompt(id: unknown, sessionId: string): Promise<void> {
+  const prompt: ActivePrompt = { id, sessionId, controller: new AbortController(), handedOver: false, cancelled: false };
+  active = prompt;
+  const respond = (result: unknown) => send({ jsonrpc: "2.0", id, result });
+  const fail = (error: { message: string; code?: number; data?: unknown }) =>
+    send({ jsonrpc: "2.0", id, error: { code: error.code ?? -32603, message: error.message, ...(error.data === undefined ? {} : { data: error.data }) } });
+  try {
+    if (script.failUntil && Date.now() < script.failUntil.until) {
+      fail({ message: script.failUntil.message, data: script.failUntil.data });
+      return;
+    }
+    const entry = script.prompts[takePromptIndex()] ?? { actions: [{ text: "no script entry" }] };
+    let end: { stopReason?: string; usage?: Record<string, number> } = {};
+    const started: Promise<string>[] = [];
+    for (const action of entry.actions) {
+      if (prompt.cancelled) break;
+      if ("text" in action) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: action.text } });
+      else if ("thought" in action) update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: action.thought } });
+      else if ("usageUpdate" in action) update(sessionId, { sessionUpdate: "usage_update", used: action.usageUpdate.used, size: action.usageUpdate.size ?? 200000 });
+      else if ("toolNotice" in action) {
+        update(sessionId, {
+          sessionUpdate: "tool_call", toolCallId: `notice-${nextId++}`, title: action.toolNotice.title, status: "pending",
+          _meta: { claudeCode: { toolName: action.toolNotice.toolName ?? action.toolNotice.title } },
+        });
+      } else if ("permission" in action) {
+        const result = await requestClient("session/request_permission", {
+          sessionId, toolCall: { toolCallId: `perm-${nextId}`, title: action.permission.title, status: "pending" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }],
+        });
+        record({ event: "permission", title: action.permission.title, result });
+      } else if ("call" in action || "calls" in action) {
+        const specs = "call" in action ? [action.call] : action.calls;
+        try {
+          const texts = await Promise.all(specs.map(spec => callTool(spec, prompt.controller.signal)));
+          if (action.echo) for (const text of texts) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `result: ${text}` } });
+        } catch (error) {
+          record({ event: "toolCallFailed", message: String(error) });
+        }
+      } else if ("startCall" in action) {
+        const pending = callTool(action.startCall, prompt.controller.signal);
+        pending.catch(error => record({ event: "toolCallFailed", message: String(error) }));
+        started.push(pending);
+      } else if ("awaitCalls" in action) {
+        const texts = await Promise.all(started.splice(0).map(pending => pending.catch(() => "")));
+        if (action.echo) for (const text of texts) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `result: ${text}` } });
+      } else if ("sleep" in action) await Bun.sleep(action.sleep);
+      else if ("wait" in action) {
+        await new Promise<void>(resolve => prompt.controller.signal.addEventListener("abort", () => resolve(), { once: true }));
+      } else if ("exit" in action) {
+        record({ event: "exit", code: action.exit });
+        process.exit(action.exit);
+      } else if ("error" in action) {
+        fail(action.error);
+        return;
+      } else if ("end" in action) end = action.end;
+      if (prompt.handedOver) {
+        respond({ stopReason: "end_turn", ...(end.usage ? { usage: end.usage } : {}) });
+        return;
+      }
+    }
+    if (prompt.cancelled) respond({ stopReason: "cancelled" });
+    else respond({ stopReason: end.stopReason ?? "end_turn", ...(end.usage ? { usage: end.usage } : {}) });
+  } finally {
+    if (active === prompt) active = undefined;
+    const next = queuedPrompts.shift();
+    if (next) void runPrompt(next.id, next.sessionId);
+  }
+}
+
+createInterface({ input: process.stdin }).on("line", line => {
+  const message = JSON.parse(line) as { id?: unknown; method?: string; params?: Record<string, unknown>; result?: unknown };
+  record({ dir: "in", message });
+  if (message.method === undefined && typeof message.id === "string" && message.id.startsWith("agent-")) {
+    pendingClientRequests.get(Number(message.id.slice(6)))?.(message.result);
+    return;
+  }
+  const params = message.params ?? {};
+  switch (message.method) {
+    case "initialize":
+      send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+      return;
+    case "session/new": {
+      const meta = params._meta as { claudeCode?: { options?: { mcpServers?: Record<string, { url: string; headers: Record<string, string> }> } } } | undefined;
+      const fromMeta = meta?.claudeCode?.options?.mcpServers?.["omp-native-tools"];
+      const fromAcp = (params.mcpServers as { name: string; type?: string; url?: string; headers?: { name: string; value: string }[] }[] | undefined)
+        ?.find(server => server.name === "omp-native-tools" && server.type === "http");
+      mcp = fromMeta ?? (fromAcp ? { url: fromAcp.url!, headers: Object.fromEntries((fromAcp.headers ?? []).map(h => [h.name, h.value])) } : undefined);
+      mcpInitialized = false;
+      sessionCounter += 1;
+      send({ jsonrpc: "2.0", id: message.id, result: {
+        sessionId: `fake-session-${sessionCounter}`,
+        configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
+          options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] }],
+      } });
+      return;
+    }
+    case "session/set_config_option":
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [] } });
+      return;
+    case "session/prompt": {
+      const sessionId = String(params.sessionId);
+      if (active) {
+        if (script.refuseConcurrentPrompt) {
+          send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Internal error: a prompt is already running" } });
+          return;
+        }
+        active.handedOver = true;
+        queuedPrompts.push({ id: message.id, sessionId });
+        return;
+      }
+      void runPrompt(message.id, sessionId);
+      return;
+    }
+    case "session/cancel":
+      record({ event: "cancel" });
+      if (active && !script.ignoreCancel) {
+        active.cancelled = true;
+        active.controller.abort();
+      }
+      return;
+    default:
+      if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, result: {} });
+  }
+});

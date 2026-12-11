@@ -10,8 +10,8 @@ export type AssistantWriter = {
   append(kind: "text" | "thinking", text: string): void;
   /** All text blocks joined. */
   text(): string;
-  /** Adds one OMP tool call and sets the stop reason to `toolUse`. */
-  toolCall(call: { name: string; arguments: Record<string, unknown> }): void;
+  /** Adds one OMP tool call, with `id` or a new one, and sets the stop reason to `toolUse`. */
+  toolCall(call: { name: string; arguments: Record<string, unknown> }, id?: string): void;
   /** Closes the last block and ends the stream with `done`. */
   finish(stopReason: "stop" | "length" | "toolUse"): void;
   /** Ends the stream with `error`. Set `errorMessage` and the other error fields first. */
@@ -64,9 +64,9 @@ export function createAssistantWriter(model: { api: Api; provider: string; id: s
     text() {
       return message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
     },
-    toolCall(call) {
+    toolCall(call, id = randomUUID()) {
       closeLastBlock();
-      const toolCall: ToolCall = { type: "toolCall", id: randomUUID(), name: call.name, arguments: call.arguments };
+      const toolCall: ToolCall = { type: "toolCall", id, name: call.name, arguments: call.arguments };
       const contentIndex = message.content.length;
       message.content.push(toolCall);
       stream.push({ type: "toolcall_start", contentIndex, partial: message });

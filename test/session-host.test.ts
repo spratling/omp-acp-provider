@@ -1,0 +1,438 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AssistantMessage, Message, Tool, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { killLiveAgentGroups, liveAgentGroups } from "../src/agent-process";
+import { createAssistantWriter } from "../src/assistant-writer";
+import type { AgentConfig } from "../src/config";
+import {
+  CLOSED_ERROR, OVERLAP_ERROR, SessionHost, closeAllHosts, hostFor, stallError, type SessionHostOptions,
+} from "../src/session-host";
+import { openSessionLog } from "../src/session-log";
+
+const FAKE_AGENT = join(import.meta.dir, "fixtures", "fake-acp-agent.ts");
+const tools = [
+  { name: "read", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } } } },
+  { name: "bash", description: "Run a command", parameters: { type: "object", properties: { command: { type: "string" } } } },
+] as unknown as Tool[];
+const model = { id: "claude/opus", api: "omp-acp-agent", provider: "acp-claude", contextWindow: 200_000,
+  cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } };
+const dirs: string[] = [];
+const hosts: SessionHost[] = [];
+
+afterEach(async () => {
+  for (const host of hosts.splice(0)) host.close();
+  closeAllHosts();
+  await Bun.sleep(50);
+  killLiveAgentGroups();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+type ScriptOptions = { prompts: { actions: unknown[] }[]; refuseConcurrentPrompt?: boolean; ignoreCancel?: boolean; failUntil?: unknown };
+
+function setup(script: ScriptOptions, hostOptions: Partial<SessionHostOptions> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "omp-acp-host-"));
+  dirs.push(dir);
+  const recordPath = join(dir, "record.jsonl");
+  const scriptPath = join(dir, "script.json");
+  writeFileSync(scriptPath, JSON.stringify({ record: recordPath, ...script }));
+  const agent: AgentConfig = {
+    id: "claude", name: "Claude", command: process.execPath, args: [FAKE_AGENT, scriptPath], env: {},
+    contextWindow: 200_000, maxTokens: 32_000, modelOverrides: {},
+    capabilities: { limitRecognition: true, persistentSession: true, tokenUsage: true },
+    persistentSession: true, holdLimitMs: 60_000, idleTimeoutMs: 60_000,
+  };
+  const log = openSessionLog(dir, "omp-session", "claude");
+  const makeHost = (overrides: Partial<SessionHostOptions> = {}) => {
+    const host = new SessionHost({ agent, sessionId: "omp-session", cwd: dir, log, holdLimitMs: 60_000, idleTimeoutMs: 60_000, ...hostOptions, ...overrides });
+    hosts.push(host);
+    return host;
+  };
+  const records = () => existsSync(recordPath)
+    ? readFileSync(recordPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line) as Record<string, any>)
+    : [];
+  const received = (method: string) => records().filter(entry => entry.dir === "in" && entry.message.method === method).map(entry => entry.message);
+  const logEvents = () => existsSync(log.path)
+    ? readFileSync(log.path, "utf8").trimEnd().split("\n").map(line => JSON.parse(line) as Record<string, any>)
+    : [];
+  const plans = () => logEvents().filter(entry => entry.event === "plan").map(entry => entry.kind === "resume" ? "resume" : entry.reason);
+  return { dir, agent, log, makeHost, records, received, logEvents, plans };
+}
+
+const user = (text: string): UserMessage => ({ role: "user", content: text, timestamp: Date.now() }) as UserMessage;
+const toolResult = (call: { id: string; name: string }, text: string, isError = false): ToolResultMessage => ({
+  role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text }], isError, timestamp: Date.now(),
+}) as ToolResultMessage;
+
+async function request(host: SessionHost, messages: Message[], options: { signal?: AbortSignal; systemPrompt?: string; tools?: Tool[]; modelId?: string } = {}) {
+  const stream = createAssistantMessageEventStream();
+  const stepModel = { ...model, id: options.modelId ?? model.id };
+  const writer = createAssistantWriter(stepModel as Parameters<typeof createAssistantWriter>[0], stream);
+  const result = await host.step(stepModel, {
+    systemPrompt: options.systemPrompt ?? "system rules", messages, tools: options.tools ?? tools,
+  }, { ...(options.signal ? { signal: options.signal } : {}) }, writer);
+  if (result.kind === "failed") {
+    writer.message.errorMessage = result.error instanceof Error ? result.error.message : String(result.error);
+    writer.fail(result.aborted);
+  }
+  writer.end();
+  const message = await stream.result();
+  return { message, result, text: message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("") };
+}
+
+function toolCallOf(message: AssistantMessage): { id: string; name: string; arguments: Record<string, unknown> } {
+  const call = message.content.find(part => part.type === "toolCall");
+  if (!call || call.type !== "toolCall") throw new Error(`no tool call in ${JSON.stringify(message.content)}`);
+  return call;
+}
+
+function promptText(prompt: { params: { prompt: { type: string; text?: string }[] } }): string {
+  return prompt.params.prompt.map(block => block.text ?? `[${block.type}]`).join("\n");
+}
+
+describe("SessionHost", () => {
+  test("two user turns resume in one ACP session, the second prompt carrying only the new message", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "first answer" }] }, { actions: [{ text: "second answer" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("hello")]);
+    expect(first.text).toBe("first answer");
+    const second = await request(host, [user("hello"), first.message, user("again")]);
+    expect(second.text).toBe("second answer");
+    const prompts = env.received("session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(promptText(prompts[1])).toBe("again");
+    expect(env.received("session/new")).toHaveLength(1);
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+  });
+
+  test("a held call is answered on the next request and the same run continues", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "reading. " }, { call: { name: "read", arguments: { path: "a.txt" } }, echo: true }, { text: " done" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("read a")]);
+    expect(first.message.stopReason).toBe("toolUse");
+    const call = toolCallOf(first.message);
+    expect(call).toMatchObject({ name: "read", arguments: { path: "a.txt" } });
+    expect(host.callHeld).toBe(true);
+    const second = await request(host, [user("read a"), first.message, toolResult(call, "contents of a")]);
+    expect(second.message.stopReason).toBe("stop");
+    expect(second.text).toBe("result: contents of a done");
+    expect(env.received("session/prompt")).toHaveLength(1);
+    expect(env.records().find(entry => entry.event === "toolResult")).toMatchObject({ name: "read", text: "contents of a", isError: false });
+  });
+
+  test("two calls in one reply reach OMP as two requests with no new prompt", async () => {
+    const env = setup({ prompts: [{ actions: [{ calls: [
+      { name: "read", arguments: { path: "1" } }, { name: "read", arguments: { path: "2" } },
+    ], echo: true }] }] });
+    const host = env.makeHost();
+    const history: Message[] = [user("read both")];
+    const first = await request(host, history);
+    const firstCall = toolCallOf(first.message);
+    await Bun.sleep(200); // let the sibling call reach the bridge, so it is queued
+    history.push(first.message, toolResult(firstCall, `body ${firstCall.arguments.path}`));
+    const second = await request(host, history);
+    const secondCall = toolCallOf(second.message);
+    expect(new Set([firstCall.arguments.path, secondCall.arguments.path])).toEqual(new Set(["1", "2"]));
+    history.push(second.message, toolResult(secondCall, `body ${secondCall.arguments.path}`));
+    const third = await request(host, history);
+    expect(third.text).toContain("result: body 1");
+    expect(third.text).toContain("result: body 2");
+    expect(env.received("session/prompt")).toHaveLength(1);
+    expect(env.logEvents().some(entry => entry.event === "next-queued-call")).toBe(true);
+  });
+
+  test("a hold expiry stops the process and the next request reseeds with the tool result replayed", async () => {
+    const env = setup({ prompts: [
+      { actions: [{ call: { name: "bash", arguments: { command: "make" } } }] },
+      { actions: [{ text: "continued after replay" }] },
+    ] }, { holdLimitMs: 150 });
+    const host = env.makeHost();
+    const first = await request(host, [user("build")]);
+    const call = toolCallOf(first.message);
+    const pid = host.pid;
+    await Bun.sleep(400);
+    expect(host.state).toBe("dead");
+    expect(pid === undefined || !liveAgentGroups().has(pid)).toBe(true);
+    const second = await request(host, [user("build"), first.message, toolResult(call, "build finished")]);
+    expect(second.text).toBe("continued after replay");
+    expect(env.plans()).toEqual(["no-session", "process-died"]);
+    const replay = promptText(env.received("session/prompt")[1]);
+    expect(replay).toContain("build finished");
+    expect(replay).toContain("Continue from the last tool result.");
+    expect(env.logEvents().some(entry => entry.event === "hold-expired")).toBe(true);
+  });
+
+  test("an abort while the stream is open fails held calls and sends session/cancel", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "working" }, { wait: true }] }] });
+    const host = env.makeHost();
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 300);
+    const aborted = await request(host, [user("go")], { signal: controller.signal });
+    expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+    expect(aborted.message.stopReason).toBe("aborted");
+    expect(env.records().some(entry => entry.event === "cancel")).toBe(true);
+    expect(host.ledger.ledger).toBeUndefined();
+  });
+
+  test("an aborted tool result is delivered to the held call and the run continues", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "bash", arguments: { command: "sleep" } }, echo: true }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("run")]);
+    const call = toolCallOf(first.message);
+    const second = await request(host, [user("run"), first.message, toolResult(call, "Tool execution was aborted", true)]);
+    expect(second.text).toBe("result: Tool execution was aborted");
+    expect(env.records().find(entry => entry.event === "toolResult")).toMatchObject({ isError: true });
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+  });
+
+  test("a limit error fails the request and the retry reseeds with run-failed", async () => {
+    const env = setup({ prompts: [
+      { actions: [{ error: { message: "Internal error: You've hit your session limit · resets 11pm (UTC)" } }] },
+      { actions: [{ text: "after the limit" }] },
+    ] });
+    const host = env.makeHost();
+    const failed = await request(host, [user("go")]);
+    expect(failed.result.kind).toBe("failed");
+    expect(failed.message.errorMessage).toContain("You've hit your session limit");
+    const retry = await request(host, [user("go")]);
+    expect(retry.text).toBe("after the limit");
+    expect(env.plans()).toEqual(["no-session", "run-failed"]);
+  });
+
+  test("a changed system prompt reseeds with system-changed, a changed tool list with tools-changed", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }, { actions: [{ text: "three" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const second = await request(host, [user("a"), first.message, user("b")], { systemPrompt: "new rules" });
+    await request(host, [user("a"), first.message, user("b"), second.message, user("c")], { systemPrompt: "new rules", tools: tools.slice(0, 1) });
+    expect(env.plans()).toEqual(["no-session", "system-changed", "tools-changed"]);
+    expect(env.received("session/new")).toHaveLength(3);
+  });
+
+  test("a process that exits reseeds with process-died", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "hi" }] }, { actions: [{ text: "again" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    process.kill(host.pid!, "SIGKILL");
+    await Bun.sleep(150);
+    expect(host.state).toBe("dead");
+    const second = await request(host, [user("a"), first.message, user("b")]);
+    expect(second.text).toBe("again");
+    expect(env.plans()).toEqual(["no-session", "process-died"]);
+  });
+
+  test("a second concurrent step is refused with no ACP traffic", async () => {
+    const env = setup({ prompts: [{ actions: [{ sleep: 300 }, { text: "slow" }] }] });
+    const host = env.makeHost();
+    const slow = request(host, [user("a")]);
+    await Bun.sleep(100);
+    const promptsBefore = env.received("session/prompt").length;
+    const overlap = await request(host, [user("a")]);
+    expect(overlap.message.errorMessage).toBe(OVERLAP_ERROR);
+    expect(env.received("session/prompt")).toHaveLength(promptsBefore);
+    expect((await slow).text).toBe("slow");
+  });
+
+  test("a model change while a call is held reseeds with model-changed", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "read", arguments: {} } }] }, { actions: [{ text: "on sonnet" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    const second = await request(host, [user("a"), first.message, toolResult(call, "x")], { modelId: "claude/sonnet" });
+    expect(second.text).toBe("on sonnet");
+    expect(env.plans()).toEqual(["no-session", "model-changed"]);
+    expect(env.received("session/set_config_option").map(message => message.params.value)).toEqual(["opus", "sonnet"]);
+  });
+
+  test("permission requests are approved only for the bridge's tools", async () => {
+    const env = setup({ prompts: [{ actions: [
+      { permission: { title: "mcp__omp-native-tools__read" } }, { permission: { title: "Bash" } }, { text: "ok" },
+    ] }] });
+    const host = env.makeHost();
+    await request(host, [user("a")]);
+    const permissions = env.records().filter(entry => entry.event === "permission");
+    expect(permissions.map(entry => entry.result.outcome.optionId)).toEqual(["allow", "reject"]);
+    expect(env.logEvents().some(entry => entry.event === "permission-denied" && entry.title === "Bash")).toBe(true);
+  });
+
+  test("a tool result plus input goes into the same run, and usage covers the whole run", async () => {
+    const env = setup({ prompts: [
+      { actions: [{ call: { name: "read", arguments: {} } }, { end: { usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0 } } }] },
+      { actions: [{ text: "saw the input" }, { end: { usage: { inputTokens: 50, outputTokens: 5, cachedReadTokens: 1000, cachedWriteTokens: 0 } } }] },
+    ] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    expect(first.message.usage.totalTokens).toBe(0);
+    const call = toolCallOf(first.message);
+    const second = await request(host, [user("a"), first.message, toolResult(call, "x"), user("also this")]);
+    expect(second.text).toBe("saw the input");
+    expect(second.message.usage).toMatchObject({ input: 150, output: 15, cacheRead: 1000, totalTokens: 1165 });
+    expect(env.received("session/prompt")).toHaveLength(2);
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+  });
+
+  test("with the agent refusing input during a held call, the request reseeds with input-during-hold", async () => {
+    const env = setup({ refuseConcurrentPrompt: true, prompts: [
+      { actions: [{ call: { name: "read", arguments: {} } }, { sleep: 200 }] },
+      { actions: [{ text: "reseeded" }] },
+    ] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    const second = await request(host, [user("a"), first.message, toolResult(call, "x"), user("also this")]);
+    expect(second.text).toBe("reseeded");
+    expect(env.plans()).toEqual(["no-session", "resume", "input-during-hold"]);
+  });
+
+  test("built-in tool notices are logged and not added to the text; bridge notices are ignored", async () => {
+    const env = setup({ prompts: [{ actions: [
+      { toolNotice: { title: "Bash", toolName: "Bash" } },
+      { toolNotice: { title: "read", toolName: "mcp__omp-native-tools__read" } },
+      { text: "clean" },
+    ] }] });
+    const host = env.makeHost();
+    expect((await request(host, [user("a")])).text).toBe("clean");
+    expect(env.logEvents().filter(entry => entry.event === "builtin-tool-seen").map(entry => entry.toolName)).toEqual(["Bash"]);
+  });
+
+  test("text that arrives while no request is open starts the next request's stream", async () => {
+    const env = setup({ prompts: [{ actions: [
+      { startCall: { name: "read", arguments: {} } }, { sleep: 100 }, { text: "between requests. " }, { awaitCalls: true }, { text: "after" },
+    ] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    await Bun.sleep(200);
+    const second = await request(host, [user("a"), first.message, toolResult(call, "x")]);
+    expect(second.text).toBe("between requests. after");
+  });
+
+  test("the reseed passes the hold timeout, output limit and settings to Claude Code", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "x" }] }] }, { holdLimitMs: 120_000 });
+    await request(env.makeHost(), [user("a")]);
+    const [sessionNew] = env.received("session/new");
+    expect(sessionNew.params.mcpServers).toEqual([]);
+    expect(sessionNew.params._meta.systemPrompt).toContain("system rules");
+    expect(sessionNew.params._meta.claudeCode.options).toMatchObject({
+      tools: [], settingSources: [],
+      env: { MCP_TOOL_TIMEOUT: "180000", MAX_MCP_OUTPUT_TOKENS: "200000", DISABLE_COMPACT: "1" },
+      settings: { autoContinueAtUsageLimit: false },
+      mcpServers: { "omp-native-tools": { type: "http" } },
+    });
+  });
+
+  test("a stalled stream ends with the stall error and session/cancel; a held call stops the watchdog", async () => {
+    const env = setup({ prompts: [
+      { actions: [{ wait: true }] },
+      { actions: [{ call: { name: "read", arguments: {} } }] },
+    ] }, { streamIdleTimeoutMs: 200 });
+    const host = env.makeHost();
+    const stalled = await request(host, [user("a")]);
+    expect(stalled.message.errorMessage).toBe(stallError(200));
+    expect(stalled.result).toMatchObject({ kind: "failed", aborted: false });
+    expect(env.records().some(entry => entry.event === "cancel")).toBe(true);
+    expect(env.logEvents().some(entry => entry.event === "stream-stalled")).toBe(true);
+    const held = await request(host, [user("b")]);
+    expect(held.message.stopReason).toBe("toolUse");
+    await Bun.sleep(400);
+    expect(host.callHeld).toBe(true);
+    expect(env.logEvents().filter(entry => entry.event === "stream-stalled")).toHaveLength(1);
+  });
+
+  test("the idle timer closes a host after its first request sooner, and never while a call is held", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ call: { name: "read", arguments: {} } }] }] },
+      { firstRequestIdleMs: 150, idleTimeoutMs: 150 });
+    const idle = env.makeHost();
+    await request(idle, [user("a")]);
+    await Bun.sleep(300);
+    expect(idle.closed).toBe(true);
+    expect(env.logEvents().some(entry => entry.event === "idle-close")).toBe(true);
+    const holding = env.makeHost();
+    await request(holding, [user("b")]);
+    await Bun.sleep(300);
+    expect(holding.closed).toBe(false);
+    expect(holding.callHeld).toBe(true);
+    expect((await request(idle, [user("a")])).message.errorMessage).toBe(CLOSED_ERROR);
+  });
+
+  test("a host that has served two requests uses idleTimeoutMs", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }] },
+      { firstRequestIdleMs: 100, idleTimeoutMs: 600 });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    await request(host, [user("a"), first.message, user("b")]);
+    await Bun.sleep(250);
+    expect(host.closed).toBe(false);
+    await Bun.sleep(500);
+    expect(host.closed).toBe(true);
+  });
+
+  test("a failure while a call is held stops the process, and the next request reseeds", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "read", arguments: {} } }] }, { actions: [{ text: "fresh" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    process.kill(host.pid!, "SIGKILL");
+    await Bun.sleep(150);
+    const second = await request(host, [user("a"), first.message, toolResult(call, "x")]);
+    expect(second.text).toBe("fresh");
+    expect(env.plans()).toEqual(["no-session", "process-died"]);
+  });
+
+  test("the exit handler kills each live process group", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "read", arguments: {} } }] }] });
+    const host = env.makeHost();
+    await request(host, [user("a")]);
+    const pid = host.pid!;
+    expect(liveAgentGroups().has(pid)).toBe(true);
+    killLiveAgentGroups();
+    await Bun.sleep(150);
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
+});
+
+describe("hostFor", () => {
+  test("keeps hosts in providerSessionState when given, and OMP's close() stops them", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "x" }] }] });
+    const state = new Map();
+    const create = (onClosed: (host: SessionHost) => void) => env.makeHost({ onClosed });
+    const found = hostFor("s1", "claude", { providerSessionState: state }, create);
+    expect(found.host).toBeDefined();
+    expect(state.get("omp-acp-provider:claude:s1")).toBe(found.host);
+    expect(hostFor("s1", "claude", { providerSessionState: state }, create).host).toBe(found.host!);
+    await request(found.host!, [user("a")]);
+    state.get("omp-acp-provider:claude:s1").close();
+    expect(found.host!.closed).toBe(true);
+    expect(state.has("omp-acp-provider:claude:s1")).toBe(false);
+  });
+
+  test("without providerSessionState, requests with one session id reach one host; releaseSession closes it", () => {
+    const env = setup({ prompts: [] });
+    const create = (onClosed: (host: SessionHost) => void) => env.makeHost({ onClosed });
+    const first = hostFor("s2", "claude", {}, create).host!;
+    expect(hostFor("s2", "claude", {}, create).host).toBe(first);
+    first.releaseSession("other");
+    expect(first.closed).toBe(false);
+    first.releaseSession("omp-session");
+    expect(first.closed).toBe(true);
+    expect(hostFor("s2", "claude", {}, create).host).not.toBe(first);
+  });
+
+  test("a third host closes the least recently used idle host; with both busy, none is given", async () => {
+    const env = setup({ prompts: [{ actions: [{ call: { name: "read", arguments: {} } }] }, { actions: [{ call: { name: "read", arguments: {} } }] }] });
+    const create = (onClosed: (host: SessionHost) => void) => env.makeHost({ onClosed });
+    const a = hostFor("a", "claude", {}, create).host!;
+    a.lastUsed = 1;
+    const b = hostFor("b", "claude", {}, create).host!;
+    b.lastUsed = 2;
+    const c = hostFor("c", "claude", {}, create).host!;
+    expect(a.closed).toBe(true);
+    expect(b.closed).toBe(false);
+    await request(b, [user("x")]);
+    await request(c, [user("y")]);
+    expect(b.busy && c.busy).toBe(true);
+    expect(hostFor("d", "claude", {}, create)).toEqual({ host: undefined, reason: "host-cap-full" });
+  });
+});

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentConfig } from "./config";
+import type { SessionLog } from "./session-log";
 
 export function hasExplicitSystemPrompt(args: string[]): boolean {
   return args.some(argument => ["--system-prompt", "--system-prompt-file"].some(option =>
@@ -106,5 +107,165 @@ export async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSign
     await closed;
     clearTimeout(killTimer);
     launch.cleanup();
+  }
+}
+
+/** The prefix of a tool call title for the bridge's tools, as Claude Code names MCP tools. */
+export const BRIDGE_TOOL_TITLE_PREFIX = "mcp__omp-native-tools__";
+
+/**
+ * The persistent path's permission policy: approve once a call to the bridge's tools, whose
+ * approvals OMP handles itself; deny anything else.
+ */
+export function allowBridgePermission(params: acp.RequestPermissionRequest): { response: acp.RequestPermissionResponse; allowed: boolean } {
+  const title = params.toolCall.title ?? "";
+  if (title.startsWith(BRIDGE_TOOL_TITLE_PREFIX)) {
+    const allow = params.options.find(option => option.kind === "allow_once");
+    if (allow) return { response: { outcome: { outcome: "selected", optionId: allow.optionId } }, allowed: true };
+  }
+  const reject = params.options.find(option => option.kind === "reject_once");
+  return {
+    response: reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } },
+    allowed: false,
+  };
+}
+
+export type StartAgentOptions = {
+  onPermission: (params: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse>;
+  /** Stderr goes here, one `stderr` event per line, when given. */
+  log?: SessionLog;
+  /** Spawn the agent as the leader of its own process group, killed as a group. */
+  detached?: boolean;
+  /** Kills the process when aborted. */
+  signal?: AbortSignal;
+};
+
+export type AgentProcess = {
+  readonly pid: number | undefined;
+  readonly connection: acp.ClientConnection;
+  readonly agentCapabilities: acp.InitializeResponse["agentCapabilities"];
+  /** Resolves when the process has exited. */
+  readonly exited: Promise<{ code: number | null; signal: string | null }>;
+  /** Whether the process has exited. */
+  readonly hasExited: boolean;
+  /** The last 8 KB of stderr. */
+  stderrTail(): string;
+  /** SIGTERM (to the group when detached), SIGKILL after `graceMs`, then waits for the exit. */
+  stop(graceMs?: number): Promise<void>;
+};
+
+const liveGroups = new Set<number>();
+let exitHandlerInstalled = false;
+
+/** Kills every live detached agent's process group. Runs on OMP's exit; synchronous. */
+export function killLiveAgentGroups(): void {
+  for (const pid of liveGroups) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+  }
+  liveGroups.clear();
+}
+
+/** The process groups of live detached agents. */
+export function liveAgentGroups(): ReadonlySet<number> {
+  return liveGroups;
+}
+
+function installExitHandler(): void {
+  if (exitHandlerInstalled) return;
+  exitHandlerInstalled = true;
+  process.on("exit", killLiveAgentGroups);
+}
+
+/**
+ * Starts an agent and connects ACP with a connection that outlives one callback, then runs
+ * `initialize` and checks the protocol version. The persistent path's counterpart of `withAcp`.
+ */
+export async function startAgent(agent: AgentConfig, cwd: string, options: StartAgentOptions): Promise<AgentProcess> {
+  const launch = prepareAgentLaunch(agent);
+  const detached = options.detached === true;
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(agent.command, launch.args, { cwd, env: agentEnvironment(agent), shell: false, detached, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (error) {
+    launch.cleanup();
+    throw error;
+  }
+  let stderrTail = "";
+  let stderrLine = "";
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => {
+    stderrTail = (stderrTail + chunk).slice(-8192);
+    if (!options.log) return;
+    stderrLine += chunk;
+    const lines = stderrLine.split(/\r?\n/);
+    stderrLine = lines.pop() ?? "";
+    for (const line of lines) if (line) options.log.write("stderr", { text: line });
+  });
+  let hasExited = false;
+  const exited = new Promise<{ code: number | null; signal: string | null }>(resolveExit => {
+    child.once("exit", (code, signal) => {
+      hasExited = true;
+      if (child.pid !== undefined) liveGroups.delete(child.pid);
+      launch.cleanup();
+      resolveExit({ code, signal });
+    });
+  });
+  const { promise: spawned, resolve: markSpawned, reject: spawnFailed } = Promise.withResolvers<void>();
+  child.once("spawn", markSpawned);
+  child.once("error", spawnFailed);
+  const kill = (signal: NodeJS.Signals) => {
+    if (hasExited) return;
+    try {
+      if (detached && child.pid !== undefined) process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch { /* already gone */ }
+  };
+  const stop = async (graceMs = 1000) => {
+    kill("SIGTERM");
+    const timer = setTimeout(() => kill("SIGKILL"), graceMs);
+    timer.unref?.();
+    await exited;
+    clearTimeout(timer);
+  };
+  const abort = () => { void stop(); };
+  options.signal?.addEventListener("abort", abort, { once: true });
+  void exited.then(() => options.signal?.removeEventListener("abort", abort));
+  try {
+    await spawned;
+  } catch (error) {
+    launch.cleanup();
+    options.signal?.removeEventListener("abort", abort);
+    throw new AgentRunError(error instanceof Error ? error.message : String(error), error, stderrTail);
+  }
+  try {
+    if (detached && child.pid !== undefined) {
+      liveGroups.add(child.pid);
+      installExitHandler();
+    }
+    const client = acp.client({ name: "omp-acp-provider" })
+      .onRequest(acp.methods.client.session.requestPermission, ctx => options.onPermission(ctx.params));
+    const input = Writable.toWeb(child.stdin!);
+    const output = Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>;
+    const connection = client.connect(acp.ndJsonStream(input, output));
+    const initialized = await Promise.race([
+      connection.agent.request(acp.methods.agent.initialize, { protocolVersion: acp.PROTOCOL_VERSION }),
+      exited.then(({ code, signal }) => { throw new Error(`ACP agent exited during initialize (code ${code}, signal ${signal})`); }),
+    ]);
+    if (initialized.protocolVersion !== acp.PROTOCOL_VERSION) {
+      throw new Error(`ACP protocol mismatch: expected ${acp.PROTOCOL_VERSION}, got ${initialized.protocolVersion}`);
+    }
+    return {
+      pid: child.pid,
+      connection,
+      agentCapabilities: initialized.agentCapabilities ?? {},
+      exited,
+      get hasExited() { return hasExited; },
+      stderrTail: () => stderrTail,
+      stop,
+    };
+  } catch (error) {
+    await stop();
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new AgentRunError(detail, error, stderrTail);
   }
 }

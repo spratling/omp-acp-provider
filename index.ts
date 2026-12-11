@@ -1,31 +1,27 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getStreamIdleTimeoutMs } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import type { ExtensionAPI, ExtensionContext, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
   AgentRunError, agentEnvironment, allowPermissionRequest, prepareAgentLaunch, shouldUseOmpSystemPrompt, withAcp,
 } from "./src/agent-process";
 import {
-  API, CLAUDE_CODE_SESSION_META, DEFAULT_WEEKLY_STOP_THRESHOLD_MS, agentDirectory, readAgents, type AgentConfig,
+  API, CLAUDE_CODE_SESSION_META, DEFAULT_HOLD_LIMIT_MS, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_WEEKLY_STOP_THRESHOLD_MS, agentDirectory, readAgents,
+  type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, type LimitVerdict } from "./src/limit-classifier";
+import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
   readAgentRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
 } from "./src/model-catalog";
 import { composeOmpSystemPrompt, flattenPrompt, promptInstructions, toolNotice } from "./src/prompt-render";
+import { SessionHost, hostFor, liveHostCount, stallError } from "./src/session-host";
 import { openSessionLog, type SessionLog } from "./src/session-log";
 import { createOmpToolBridge, type OmpToolBridge, type OmpToolRequest } from "./src/tool-bridge";
 import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./src/usage-mapper";
 
-/** A run that ended normally with a usage-limit text as its reply. */
-class LimitReplyError extends Error {
-  constructor(readonly verdict: LimitVerdict, text: string) {
-    super(text);
-    this.name = "LimitReplyError";
-  }
-}
 
 /**
  * Classifies a failed run of an agent with `limitRecognition`, writes the verdict into the message,
@@ -88,12 +84,61 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
         const append = writer.append;
         const selectedModel = model.id.startsWith(`${agent.id}/`) ? model.id.slice(agent.id.length + 1) : undefined;
         const observedModelId = selectedModel ?? agent.id;
+        const sessionId = options.sessionId ?? "unknown-session";
+        const sessionLog = () => openSessionLog(agentDirectory(), sessionId, agent.id);
+        if (agent.persistentSession) {
+          if (!options.parentSessionId && (context.tools?.length ?? 0) > 0) {
+            const found = hostFor(sessionId, agent.id, { providerSessionState: options.providerSessionState }, onClosed => {
+              const log = sessionLog();
+              const host = new SessionHost({
+                agent, sessionId, cwd: options.cwd || process.cwd(), log,
+                holdLimitMs: agent.holdLimitMs ?? DEFAULT_HOLD_LIMIT_MS,
+                idleTimeoutMs: agent.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
+                ...(getStreamIdleTimeoutMs() === undefined ? {} : { streamIdleTimeoutMs: getStreamIdleTimeoutMs() }),
+                onContextWindow: (modelId, size) => observedContextWindows.set(modelId, size),
+                onClosed: closed => {
+                  onClosed(closed);
+                  log.write("live-hosts", { count: liveHostCount(agent.id), change: "closed" });
+                },
+              });
+              log.write("live-hosts", { count: liveHostCount(agent.id) + 1, change: "opened" });
+              return host;
+            });
+            if (found.host) {
+              const host = found.host;
+              void (async () => {
+                try {
+                  const result = await host.step(model, context, options, writer);
+                  if (result.kind === "failed") {
+                    message.errorMessage = result.error instanceof Error ? result.error.message : String(result.error);
+                    if (!result.aborted && agent.capabilities?.limitRecognition) {
+                      recordLimitVerdict(agent, message, result.error, sessionId, noticeContext);
+                    }
+                    writer.fail(result.aborted);
+                  }
+                } catch (error) {
+                  message.errorMessage = error instanceof Error ? error.message : String(error);
+                  writer.fail(options.signal?.aborted === true);
+                } finally {
+                  writer.end();
+                }
+              })();
+              return stream;
+            }
+            sessionLog().write("host-cap-full", { liveHosts: liveHostCount(agent.id) });
+          } else {
+            sessionLog().write("side-request", { parentSessionId: options.parentSessionId ?? null, tools: context.tools?.length ?? 0 });
+          }
+        }
         void (async () => {
           const outerSignal = options.signal;
           const acpController = new AbortController();
           const relayAbort = () => acpController.abort(outerSignal?.reason);
           let bridge: OmpToolBridge | undefined;
           let pendingToolCall: OmpToolRequest | undefined;
+          const streamIdleTimeoutMs = getStreamIdleTimeoutMs();
+          let watchdog: ReturnType<typeof setTimeout> | undefined;
+          let stalled = false;
           const contextUsage: ContextUsageState = {};
           if (outerSignal?.aborted) relayAbort();
           else outerSignal?.addEventListener("abort", relayAbort, { once: true });
@@ -118,6 +163,17 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 });
                 if (bridge) builder.withMcpServer(bridge.mcpServer);
                 const session = await builder.start({ cancellationSignal: acpController.signal });
+                const armWatchdog = () => {
+                  clearTimeout(watchdog);
+                  if (streamIdleTimeoutMs === undefined || pendingToolCall) return;
+                  watchdog = setTimeout(() => {
+                    stalled = true;
+                    sessionLog().write("stream-stalled", { timeoutMs: streamIdleTimeoutMs });
+                    void ctx.notify(acp.methods.agent.session.cancel, { sessionId: session.sessionId }).catch(() => {});
+                    acpController.abort();
+                  }, streamIdleTimeoutMs);
+                };
+                armWatchdog();
                 try {
                   const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
                   if (selectedModel && modelOption?.type === "select") {
@@ -129,6 +185,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   const updates = (async () => {
                     for (;;) {
                       const event = await session.nextUpdate();
+                      armWatchdog();
                       if (event.kind === "stop") return;
                       const update = event.update;
                       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") append("text", update.content.text);
@@ -154,7 +211,10 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   }
                   // ACP max_turn_requests is an agent-side request limit, not an OMP tool call.
                   message.stopReason = result.stopReason === "max_tokens" ? "length" : "stop";
-                } finally { session.dispose(); }
+                } finally {
+                  clearTimeout(watchdog);
+                  session.dispose();
+                }
               }, async params => allowPermissionRequest(params.options), useOmpSystemPrompt ? systemPrompt : undefined);
             } catch (error) {
               if (!pendingToolCall || outerSignal?.aborted) throw error;
@@ -168,8 +228,10 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             writer.finish(message.stopReason === "length" || message.stopReason === "toolUse" ? message.stopReason : "stop");
           } catch (error) {
             const aborted = outerSignal?.aborted === true;
-            message.errorMessage = error instanceof Error ? error.message : String(error);
-            if (!aborted && agent.capabilities?.limitRecognition) {
+            message.errorMessage = stalled && streamIdleTimeoutMs !== undefined
+              ? stallError(streamIdleTimeoutMs)
+              : error instanceof Error ? error.message : String(error);
+            if (!aborted && !stalled && agent.capabilities?.limitRecognition) {
               recordLimitVerdict(agent, message, error, options.sessionId, noticeContext);
             }
             writer.fail(aborted);
