@@ -11,10 +11,16 @@ import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-s
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema/wire";
 import type { ExtensionAPI, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AssistantMessage, Model as OmpModel, Tool as OmpTool, ToolCall } from "@oh-my-pi/pi-ai";
+import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./src/usage-mapper";
 type ModelMetadataOverride = {
   contextWindow?: number;
   maxTokens?: number;
   cost?: Partial<Model["cost"]>;
+};
+/** What an agent is known to support, set in code on its preset. Not config keys. */
+type PresetCapabilities = {
+  /** The agent reports a run's token counts in `PromptResponse.usage`. */
+  tokenUsage?: boolean;
 };
 type AgentConfig = {
   id: string;
@@ -26,6 +32,7 @@ type AgentConfig = {
   maxTokens: number;
   metadataProvider?: string;
   modelOverrides: Record<string, ModelMetadataOverride>;
+  capabilities?: PresetCapabilities;
 };
 type Model = {
   id: string; name: string; api: string; provider: string; baseUrl: string;
@@ -40,7 +47,8 @@ const COST_KEYS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" | "command" | "args"> & Partial<AgentConfig>> = {
   auggie: { id: "auggie", name: "Auggie", command: "auggie", args: ["--acp"], env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" } },
   bob: { id: "bob", name: "IBM Bob", command: "bob", args: ["acp"] },
-  claude: { id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic" },
+  claude: { id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic",
+    capabilities: { tokenUsage: true } },
   cline: { id: "cline", name: "Cline", command: "cline", args: ["--acp"] },
   codebuddy: { id: "codebuddy", name: "CodeBuddy", command: "codebuddy", args: ["--acp"], metadataProvider: "codebuddy" },
   codex: { id: "codex", name: "Codex", command: "codex-acp", args: [], metadataProvider: "openai" },
@@ -367,6 +375,7 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
         contextWindow: DEFAULT_CONTEXT_WINDOW,
         maxTokens: DEFAULT_MAX_TOKENS,
         modelOverrides: {},
+        ...(preset.capabilities ? { capabilities: { ...preset.capabilities } } : {}),
       });
     }
   }
@@ -394,6 +403,7 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
       throw new Error(`${label}.metadataProvider must be a non-empty string`);
     }
     const modelOverrides = readModelOverrides(entry.modelOverrides ?? {}, `${label}.modelOverrides`);
+    const presetCapabilities = Object.hasOwn(AUTO_AGENT_PRESETS, id) ? AUTO_AGENT_PRESETS[id].capabilities : undefined;
     agents.set(id, {
       id,
       name: typeof entry.name === "string" && entry.name.trim() ? entry.name : previous?.name ?? id,
@@ -403,6 +413,7 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
       contextWindow: positiveInteger(entry.contextWindow, previous?.contextWindow ?? DEFAULT_CONTEXT_WINDOW, `${label}.contextWindow`),
       maxTokens: positiveInteger(entry.maxTokens, previous?.maxTokens ?? DEFAULT_MAX_TOKENS, `${label}.maxTokens`),
       modelOverrides: { ...previous?.modelOverrides, ...modelOverrides },
+      ...(presetCapabilities ? { capabilities: { ...presetCapabilities } } : {}),
       ...(typeof metadataProvider === "string" ? { metadataProvider } : {}),
     });
   }
@@ -890,6 +901,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
           const relayAbort = () => acpController.abort(outerSignal?.reason);
           let bridge: OmpToolBridge | undefined;
           let pendingToolCall: OmpToolRequest | undefined;
+          const contextUsage: ContextUsageState = {};
           if (outerSignal?.aborted) relayAbort();
           else outerSignal?.addEventListener("abort", relayAbort, { once: true });
           try {
@@ -928,8 +940,9 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                       else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") append("text", toolNotice({ sessionUpdate: update.sessionUpdate, title: update.title, status: update.status }));
                       else if (update.sessionUpdate === "usage_update") {
                         if (Number.isInteger(update.size) && update.size > 0) observedContextWindows.set(observedModelId, update.size);
-                        if (Number.isInteger(update.used) && update.used >= 0) message.usage.contextTokens = update.used;
-                        if (update.cost && Number.isFinite(update.cost.amount) && update.cost.amount >= 0) {
+                        if (agent.capabilities?.tokenUsage) applyContextUsage(message.usage, update, contextUsage);
+                        else if (Number.isInteger(update.used) && update.used >= 0) message.usage.contextTokens = update.used;
+                        if (!agent.capabilities?.tokenUsage && update.cost && Number.isFinite(update.cost.amount) && update.cost.amount >= 0) {
                           if (update.cost.currency.toUpperCase() === "USD") message.usage.cost.total = update.cost.amount;
                           else if (update.cost.currency.toLowerCase() === "credits") message.usage.credits = { cost: update.cost.amount };
                         }
@@ -939,6 +952,10 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   const [result] = await Promise.all([run, updates]);
                   if (result.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn");
                   if (result.stopReason === "refusal") throw new Error("ACP agent refused the prompt");
+                  if (agent.capabilities?.tokenUsage) {
+                    const usage = mapPromptUsage((result as { usage?: unknown }).usage, model);
+                    if (usage) Object.assign(message.usage, usage);
+                  }
                   // ACP max_turn_requests is an agent-side request limit, not an OMP tool call.
                   message.stopReason = result.stopReason === "max_tokens" ? "length" : "stop";
                 } finally { session.dispose(); }

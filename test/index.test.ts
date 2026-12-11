@@ -379,6 +379,83 @@ describe("ACP provider config and prompt", () => {
     }
   });
 
+  test("gives preset capabilities to the preset and to an agents[] entry with its id only", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    try {
+      writeFileSync(path, JSON.stringify({ auto: { claude: true, codex: true } }));
+      const auto = __testing.readAgents(path);
+      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ tokenUsage: true });
+      expect(auto.find(agent => agent.id === "codex")?.capabilities).toBeUndefined();
+      writeFileSync(path, JSON.stringify({ agents: [
+        { id: "claude", command: "custom-claude-acp" },
+        { id: "other", command: "agent" },
+        { id: "constructor", command: "agent" },
+      ] }));
+      const configured = __testing.readAgents(path);
+      expect(configured.map(agent => agent.capabilities)).toEqual([{ tokenUsage: true }, undefined, undefined]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reports token counts and computes cost from them for agents with tokenUsage", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const acpServer = `
+      const readline = require("node:readline");
+      const send = value => process.stdout.write(JSON.stringify(value) + "\\n");
+      const update = value => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "usage-session", update: value } });
+      readline.createInterface({ input: process.stdin }).on("line", line => {
+        const request = JSON.parse(line);
+        if (!("id" in request) || !("method" in request)) return;
+        let result = {};
+        if (request.method === "initialize") result = { protocolVersion: 1 };
+        else if (request.method === "session/new") result = { sessionId: "usage-session" };
+        else if (request.method === "session/prompt") {
+          update({ sessionUpdate: "usage_update", used: 7000, size: 200000, cost: { amount: 9.99, currency: "USD" } });
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "counted" } });
+          update({ sessionUpdate: "usage_update", used: 0, size: 200000, cost: { amount: 19.99, currency: "USD" } });
+          result = { stopReason: "end_turn", usage: {
+            inputTokens: 1000, outputTokens: 200, cachedReadTokens: 5000, cachedWriteTokens: 400, totalTokens: 6600,
+          } };
+        }
+        send({ jsonrpc: "2.0", id: request.id, result });
+      });
+    `;
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [{
+        id: "claude", command: process.execPath, args: ["-e", acpServer],
+        modelOverrides: { claude: { cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } } },
+      }] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const claude = registrations.get("acp-claude");
+      const model = claude?.models?.[0];
+      if (!claude?.streamSimple || !model) throw new Error("Claude ACP provider was not registered");
+      const result = await claude.streamSimple(
+        model as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0],
+        { messages: [{ role: "user", content: "count" }] } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+        { cwd: dir },
+      ).result();
+      expect(textOf(result)).toBe("counted");
+      expect(result.usage).toMatchObject({
+        input: 1000, output: 200, cacheRead: 5000, cacheWrite: 400, totalTokens: 6600, contextTokens: 7000,
+      });
+      expect(result.usage.cost.input).toBeCloseTo(0.003, 10);
+      expect(result.usage.cost.output).toBeCloseTo(0.003, 10);
+      expect(result.usage.cost.cacheRead).toBeCloseTo(0.0015, 10);
+      expect(result.usage.cost.cacheWrite).toBeCloseTo(0.0015, 10);
+      expect(result.usage.cost.total).toBeCloseTo(0.009, 10);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("rejects duplicate IDs and invalid context limits", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const path = join(dir, "config.json");
