@@ -263,4 +263,4 @@ bun test
 bun run typecheck
 ```
 
-The tests need a Bun that has `Bun.JSONC`; on Bun 1.2.21, which lacks it, two OpenCode JSONC tests fail.
+The tests need a Bun that has `Bun.JSONC` (1.4.5 passes; 1.2.21 lacks it and fails two OpenCode JSONC tests).
