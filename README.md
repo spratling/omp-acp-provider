@@ -108,7 +108,8 @@ With an explicit tool policy argument the plugin adds no `--tools ""`; with an e
 prompt file. Custom arguments must still include the ACP startup arguments.
 
 When an agent sends an ACP permission request, the plugin picks `allow_once` without showing an OMP approval prompt. On the
-`claude` persistent path, only calls to OMP's bridged tools are approved; everything else is rejected.
+`claude` persistent path, and on every path for `kiro`, only calls to OMP's bridged tools are approved; everything else is
+rejected and logged as `permission-denied`. Without this, a fallback to Kiro could run Kiro's built-in shell outside OMP.
 
 Run only trusted ACP programs: the child inherits the credentials in OMP's environment, and the system prompt and conversation
 are sent to the program and its backend. On errors, the tail of the client's stderr can appear in OMP's error records and in

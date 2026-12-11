@@ -117,9 +117,19 @@ export const BRIDGE_TOOL_TITLE_PREFIX = "mcp__omp-native-tools__";
  * The persistent path's permission policy: approve once a call to the bridge's tools, whose
  * approvals OMP handles itself; deny anything else.
  */
-export function allowBridgePermission(params: acp.RequestPermissionRequest): { response: acp.RequestPermissionResponse; allowed: boolean } {
+/** Kiro's title for a call to the bridge, `@omp-native-tools/<tool>`. */
+export const KIRO_BRIDGE_TITLE_PREFIX = "@omp-native-tools/";
+
+/** Whether a permission request is for one of OMP's bridged tools, in Claude Code's or Kiro's form. */
+export function isBridgePermission(params: acp.RequestPermissionRequest): boolean {
   const title = params.toolCall.title ?? "";
-  if (title.startsWith(BRIDGE_TOOL_TITLE_PREFIX)) {
+  if (title.startsWith(BRIDGE_TOOL_TITLE_PREFIX) || title.startsWith(KIRO_BRIDGE_TITLE_PREFIX)) return true;
+  const meta = (params.toolCall as { _meta?: { kiro?: { serverName?: unknown } } })._meta;
+  return meta?.kiro?.serverName === "omp-native-tools";
+}
+
+export function allowBridgePermission(params: acp.RequestPermissionRequest): { response: acp.RequestPermissionResponse; allowed: boolean } {
+  if (isBridgePermission(params)) {
     const allow = params.options.find(option => option.kind === "allow_once");
     if (allow) return { response: { outcome: { outcome: "selected", optionId: allow.optionId } }, allowed: true };
   }

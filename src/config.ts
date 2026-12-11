@@ -16,6 +16,11 @@ export type PresetCapabilities = {
   persistentSession?: boolean;
   /** The agent reports a run's token counts in `PromptResponse.usage`. */
   tokenUsage?: boolean;
+  /**
+   * Approve permission requests only for OMP's bridged tools, and reject the agent's built-in ones,
+   * on every path. For agents that would otherwise run shell commands and edits outside OMP.
+   */
+  bridgeOnlyPermissions?: boolean;
 };
 
 export type AgentConfig = {
@@ -76,7 +81,8 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   gemini: { id: "gemini", name: "Gemini CLI", command: "gemini", args: ["--acp"], metadataProvider: "google" },
   goose: { id: "goose", name: "Goose", command: "goose", args: ["acp"] },
   kimi: { id: "kimi", name: "Kimi Code", command: "kimi", args: ["acp"], metadataProvider: "moonshot" },
-  kiro: { id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: ["acp", "--agent-engine=v3"] },
+  kiro: { id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: ["acp", "--agent-engine=v3"],
+    capabilities: { bridgeOnlyPermissions: true } },
   minimax: { id: "minimax", name: "MiniMax Code", command: "mcode", args: ["acp"], metadataProvider: "minimax" },
   mistral: { id: "mistral", name: "Mistral Vibe", command: "vibe-acp", args: [], metadataProvider: "mistral" },
   opencode: { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], metadataProvider: "opencode" },
