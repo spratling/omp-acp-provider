@@ -282,7 +282,13 @@ export class SessionHost implements ProviderSessionState {
       log: this.#options.log,
       onPermission: async params => {
         const { response, allowed } = allowBridgePermission(params);
-        if (!allowed) this.#options.log.write("permission-denied", { title: params.toolCall.title ?? null });
+        const meta = (params.toolCall as { _meta?: unknown })._meta;
+        this.#options.log.write(allowed ? "permission-allowed" : "permission-denied", {
+          title: params.toolCall.title ?? null,
+          kind: params.toolCall.kind ?? null,
+          options: params.options.map(option => option.kind),
+          ...(meta === undefined ? {} : { meta }),
+        });
         return response;
       },
     });
@@ -302,13 +308,22 @@ export class SessionHost implements ProviderSessionState {
         claudeCode: { options: {
           tools: [],
           settingSources: [],
+          // Only the bridge: no MCP servers from ~/.claude.json or a project, and no claude.ai
+          // connectors, which settingSources doesn't cover (found in check 0.4).
+          strictMcpConfig: true,
           mcpServers: { "omp-native-tools": this.#bridge.mcpServerForHold() },
           env: {
             MCP_TOOL_TIMEOUT: String(holdLimitMs + 60_000),
             MAX_MCP_OUTPUT_TOKENS: String(model.contextWindow),
             DISABLE_COMPACT: "1",
+            ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+            // OMP's context only: no Claude Code memory, CLAUDE.md files or bundled skills (check 0.4).
+            CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+            CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+            CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
+            CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1",
           },
-          settings: { autoContinueAtUsageLimit: false },
+          settings: { autoContinueAtUsageLimit: false, disableClaudeAiConnectors: true, autoMemoryEnabled: false },
         } },
       },
     });
@@ -479,7 +494,7 @@ export class SessionHost implements ProviderSessionState {
     const timer = setTimeout(() => this.#onHoldExpired(generation, call), remaining);
     timer.unref?.();
     this.#holdTimers.set(call, timer);
-    this.#options.log.write("call-received", { tool: call.name });
+    this.#options.log.write("call-received", { tool: call.name, progressToken: call.progressToken });
     if (!this.#held && this.#current && !this.#current.settled) {
       this.#held = { call };
       this.#clearWatchdog();

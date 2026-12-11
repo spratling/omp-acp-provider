@@ -272,6 +272,8 @@ export type HeldCall = {
   readonly arguments: Record<string, unknown>;
   /** `Date.now()` when the bridge received the call. */
   readonly receivedAt: number;
+  /** Whether the client sent a progress token, so keepalives are progress notifications, not comments. */
+  readonly progressToken: boolean;
   /** Whether the call is still open: not answered, failed, or dropped by the client. */
   readonly open: boolean;
   /** Answers the call with a tool result and closes its stream. */
@@ -418,6 +420,7 @@ export async function createHoldToolBridge(tools: OmpTool[], options: HoldToolBr
       name: params.name,
       arguments: (params.arguments ?? {}) as Record<string, unknown>,
       receivedAt: now(),
+      progressToken: progressToken !== undefined,
       get open() { return open; },
       respond(result) {
         finish(mcpResponse(raw.id, { content: result.content, ...(result.isError ? { isError: true } : {}) }));

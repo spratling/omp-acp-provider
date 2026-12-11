@@ -2,7 +2,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getStreamIdleTimeoutMs } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import type { ExtensionAPI, ExtensionContext, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Tool as OmpTool } from "@oh-my-pi/pi-ai";
 import {
   AgentRunError, agentEnvironment, allowPermissionRequest, prepareAgentLaunch, shouldUseOmpSystemPrompt, withAcp,
 } from "./src/agent-process";
@@ -17,6 +17,7 @@ import {
   readAgentRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
 } from "./src/model-catalog";
 import { composeOmpSystemPrompt, flattenPrompt, promptInstructions, toolNotice } from "./src/prompt-render";
+import { systemKeyOf, toolsKeyOf } from "./src/ledger";
 import { SessionHost, hostFor, liveHostCount, stallError } from "./src/session-host";
 import { openSessionLog, type SessionLog } from "./src/session-log";
 import { createOmpToolBridge, type OmpToolBridge, type OmpToolRequest } from "./src/tool-bridge";
@@ -56,6 +57,34 @@ function recordLimitVerdict(agent: AgentConfig, message: AssistantMessage, error
   if (verdict.limitKind === "weekly" && applied && noticeContext?.hasUI) noticeContext.ui.notify(applied.displayText, "error");
 }
 
+/** Request option fields that might tell a subagent's or a side request apart from the main session's. */
+const MARKER_OPTIONS = ["initiatorOverride", "promptCacheKey", "metadata", "requestMetadata", "taskBudget"] as const;
+
+/**
+ * Logs what identifies a request and what would make a persistent session reseed: hashes and counts
+ * only, never prompt text. Used by design checks 0.5 and 0.6.
+ */
+function logRequest(log: SessionLog, context: { systemPrompt?: unknown; messages: readonly unknown[]; tools?: readonly OmpTool[] },
+  options: Record<string, unknown>): void {
+  const markers: Record<string, unknown> = {};
+  for (const key of MARKER_OPTIONS) {
+    const value = options[key];
+    if (value === undefined) continue;
+    markers[key] = typeof value === "object" && value !== null ? Object.keys(value) : value;
+  }
+  log.write("request", {
+    parentSessionId: options.parentSessionId ?? null,
+    providerSessionState: options.providerSessionState instanceof Map,
+    messages: context.messages.length,
+    lastRole: (context.messages.at(-1) as { role?: unknown } | undefined)?.role ?? null,
+    tools: context.tools?.length ?? 0,
+    systemKey: systemKeyOf(composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true)).slice(0, 16),
+    toolsKey: toolsKeyOf(context.tools ?? []).slice(0, 16),
+    optionKeys: Object.keys(options).filter(key => options[key] !== undefined).sort(),
+    ...markers,
+  });
+}
+
 export default function ompAcpProvider(pi: ExtensionAPI) {
   let modelQuery: ExtensionModelQuery | undefined;
   // streamSimple gets no extension context, so the latest one is kept for notices.
@@ -86,6 +115,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
         const observedModelId = selectedModel ?? agent.id;
         const sessionId = options.sessionId ?? "unknown-session";
         const sessionLog = () => openSessionLog(agentDirectory(), sessionId, agent.id);
+        if (agent.capabilities?.persistentSession) logRequest(sessionLog(), context, options as unknown as Record<string, unknown>);
         if (agent.persistentSession) {
           if (!options.parentSessionId && (context.tools?.length ?? 0) > 0) {
             const found = hostFor(sessionId, agent.id, { providerSessionState: options.providerSessionState }, onClosed => {

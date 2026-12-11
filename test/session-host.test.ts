@@ -259,7 +259,8 @@ describe("SessionHost", () => {
 
   test("a tool result plus input goes into the same run, and usage covers the whole run", async () => {
     const env = setup({ prompts: [
-      { actions: [{ call: { name: "read", arguments: {} } }, { end: { usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0 } } }] },
+      // The usage comes first: a prompt that is taken over answers with the usage set so far.
+      { actions: [{ end: { usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0 } } }, { call: { name: "read", arguments: {} } }] },
       { actions: [{ text: "saw the input" }, { end: { usage: { inputTokens: 50, outputTokens: 5, cachedReadTokens: 1000, cachedWriteTokens: 0 } } }] },
     ] });
     const host = env.makeHost();
@@ -316,9 +317,10 @@ describe("SessionHost", () => {
     expect(sessionNew.params.mcpServers).toEqual([]);
     expect(sessionNew.params._meta.systemPrompt).toContain("system rules");
     expect(sessionNew.params._meta.claudeCode.options).toMatchObject({
-      tools: [], settingSources: [],
-      env: { MCP_TOOL_TIMEOUT: "180000", MAX_MCP_OUTPUT_TOKENS: "200000", DISABLE_COMPACT: "1" },
-      settings: { autoContinueAtUsageLimit: false },
+      tools: [], settingSources: [], strictMcpConfig: true,
+      env: { MCP_TOOL_TIMEOUT: "180000", MAX_MCP_OUTPUT_TOKENS: "200000", DISABLE_COMPACT: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
+      settings: { autoContinueAtUsageLimit: false, disableClaudeAiConnectors: true, autoMemoryEnabled: false },
       mcpServers: { "omp-native-tools": { type: "http" } },
     });
   });

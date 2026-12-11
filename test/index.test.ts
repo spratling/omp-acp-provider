@@ -705,8 +705,11 @@ describe("ACP provider config and prompt", () => {
       expect(otherAgent.errorMessage).toContain("You've hit your session limit");
       expect(JSON.parse(readFileSync(metaPath, "utf8"))).toBeNull();
 
-      const log = readFileSync(join(dir, "logs", "acp-provider", "omp-session_1-claude.log"), "utf8").trimEnd().split("\n")
+      const allEvents = readFileSync(join(dir, "logs", "acp-provider", "omp-session_1-claude.log"), "utf8").trimEnd().split("\n")
         .map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(allEvents.filter(entry => entry.event === "request")).toHaveLength(4);
+      expect(allEvents.find(entry => entry.event === "request")).toMatchObject({ messages: 1, lastRole: "user", tools: 0, parentSessionId: null });
+      const log = allEvents.filter(entry => entry.event === "limit-verdict");
       expect(log.map(entry => [entry.event, entry.verdict, entry.limitKind, entry.stopped, entry.source])).toEqual([
         ["limit-verdict", "usage-limit", "five-hour", false, "error"],
         ["limit-verdict", "usage-limit", "weekly", true, "error"],
