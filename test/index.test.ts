@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ompAcpProvider, { __testing } from "../index";
@@ -181,41 +181,93 @@ describe("ACP provider config and prompt", () => {
     expect(ask("read", { kiro: { serverName: "other-server" } })).toBe(false);
   });
 
-  test("rejects Kiro's built-in tools on the one-shot path and logs each one", async () => {
+  /** Runs one one-shot request on a fake agent configured as `kiro`, with HOME and OMP's directory in a temp dir. */
+  async function runAsKiro(script: Record<string, unknown>, check: (run: {
+    dir: string; reply: Awaited<ReturnType<ReturnType<NonNullable<ProviderConfig["streamSimple"]>>["result"]>>;
+    records: Record<string, any>[]; log: string;
+  }) => void | Promise<void>, before?: (dir: string) => void) {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
-    const previous = process.env.PI_CODING_AGENT_DIR;
+    const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
     const recordPath = join(dir, "record.jsonl");
     const scriptPath = join(dir, "script.json");
-    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, prompts: [{ actions: [
-      { permission: { title: "echo hi" } }, { permission: { title: "@omp-native-tools/read" } }, { text: "done" },
-    ] }] }));
+    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, ...script }));
     try {
       writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
         { id: "kiro", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
       ] }));
       process.env.PI_CODING_AGENT_DIR = dir;
+      process.env.HOME = dir;
+      before?.(dir);
       const registrations = new Map<string, ProviderConfig>();
       ompAcpProvider({
         registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
         on: () => {},
       } as unknown as ExtensionAPI);
       const provider = registrations.get("acp-kiro")!;
+      const model = { ...provider.models![0], id: "kiro/sonnet" } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0];
       const reply = await provider.streamSimple!(
-        provider.models![0] as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0],
+        model,
         { messages: [{ role: "user", content: "hi" }] } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
         { cwd: dir, sessionId: "kiro-session" } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
       ).result();
-      expect(reply.stopReason).toBe("stop");
-      const permissions = readFileSync(recordPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line))
-        .filter(entry => entry.event === "permission");
-      expect(permissions.map(entry => [entry.title, entry.result.outcome.optionId])).toEqual([["echo hi", "reject"], ["@omp-native-tools/read", "allow"]]);
-      const log = readFileSync(join(dir, "logs", "acp-provider", "kiro-session-kiro.log"), "utf8");
-      expect(log).toContain('"event":"permission-denied","title":"echo hi"');
+      const records = existsSync(recordPath) ? readFileSync(recordPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line)) : [];
+      const logPath = join(dir, "logs", "acp-provider", "kiro-session-kiro.log");
+      await check({ dir, reply, records, log: existsSync(logPath) ? readFileSync(logPath, "utf8") : "" });
     } finally {
-      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previous;
+      if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+      if (previous.home === undefined) delete process.env.HOME;
+      else process.env.HOME = previous.home;
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  test("rejects Kiro's built-in tools on the one-shot path and logs each one", async () => {
+    await runAsKiro({ prompts: [{ actions: [
+      { permission: { title: "echo hi" } }, { permission: { title: "@omp-native-tools/read" } }, { text: "done" },
+    ] }] }, ({ reply, records, log }) => {
+      expect(reply.stopReason).toBe("stop");
+      const permissions = records.filter(entry => entry.event === "permission");
+      expect(permissions.map(entry => [entry.title, entry.result.outcome.optionId])).toEqual([["echo hi", "reject"], ["@omp-native-tools/read", "allow"]]);
+      expect(log).toContain('"event":"permission-denied","title":"echo hi"');
+    });
+  });
+
+  test("Kiro: writes the locked-down agent and selects it as the mode before the model", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [{ text: "done" }] }] }, ({ dir, reply, records, log }) => {
+      expect(reply.stopReason).toBe("stop");
+      const agentFile = JSON.parse(readFileSync(join(dir, ".kiro", "agents", "omp-acp-provider.json"), "utf8"));
+      expect(agentFile.tools).toEqual(["@omp-native-tools"]);
+      expect(agentFile.includeMcpJson).toBe(false);
+      const sets = records.filter(entry => entry.dir === "in" && entry.message.method === "session/set_config_option")
+        .map(entry => [entry.message.params.configId, entry.message.params.value]);
+      expect(sets).toEqual([["mode", "omp-acp-provider"], ["model", "sonnet"]]);
+      expect(log).toContain('"event":"kiro-agent-file","written":true');
+      expect(log).not.toContain("mode-not-locked");
+    });
+  });
+
+  test("Kiro: logs mode-not-locked when Kiro doesn't offer the agent, and still runs", async () => {
+    await runAsKiro({ modes: ["vibe"], prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records, log }) => {
+      expect(reply.stopReason).toBe("stop");
+      const sets = records.filter(entry => entry.dir === "in" && entry.message.method === "session/set_config_option");
+      expect(sets.map(entry => entry.message.params.configId)).toEqual(["model"]);
+      expect(log).toContain('"event":"mode-not-locked","modes":["vibe"]');
+    });
+  });
+
+  test("Kiro: a usage-limit error becomes a usage limit OMP can fall back on", async () => {
+    await runAsKiro({ prompts: [{ actions: [{ error: {
+      code: -32000, message: "You've reached your monthly usage limit. Please return next month to continue building.",
+      data: { errorType: "UsageLimitReachedError", retryErrorType: "CLIENT_ERROR" },
+    } }] }] }, async ({ reply, log }) => {
+      const { Flag, is } = await import("@oh-my-pi/pi-ai/error");
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toStartWith("Kiro usage limit reached (monthly limit).");
+      expect(reply.errorStatus).toBe(429);
+      expect(is(reply.errorId!, Flag.UsageLimit)).toBe(true);
+      expect(log).toContain('"event":"limit-verdict","verdict":"usage-limit","agent":"kiro","period":"monthly"');
+    });
   });
 
   test("auto-approves ACP permission requests for one operation only", () => {

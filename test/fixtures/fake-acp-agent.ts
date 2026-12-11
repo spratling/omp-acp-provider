@@ -32,6 +32,8 @@ type Script = {
   failUntil?: { until: number; message: string; data?: unknown };
   refuseConcurrentPrompt?: boolean;
   ignoreCancel?: boolean;
+  /** Offers a `mode` select config option with these values, as Kiro does for its agents. */
+  modes?: string[];
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
@@ -188,8 +190,12 @@ createInterface({ input: process.stdin }).on("line", line => {
       sessionCounter += 1;
       send({ jsonrpc: "2.0", id: message.id, result: {
         sessionId: `fake-session-${sessionCounter}`,
-        configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
-          options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] }],
+        configOptions: [
+          ...(script.modes ? [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: script.modes[0],
+            options: script.modes.map(value => ({ name: value, value })) }] : []),
+          { id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
+            options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] },
+        ],
       } });
       return;
     }

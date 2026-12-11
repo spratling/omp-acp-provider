@@ -11,6 +11,7 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, KIRO_AGENT_NAME, kiroModeOption, selectValues } from "./src/kiro";
 import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
@@ -178,6 +179,13 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             const useOmpSystemPrompt = shouldUseOmpSystemPrompt(agent, systemPrompt);
             const prompt = flattenPrompt(context, tools.length > 0, useOmpSystemPrompt);
             if (!prompt) throw new Error("ACP provider received an empty prompt");
+            if (agent.capabilities?.kiroAgentMode) {
+              try {
+                if (ensureKiroAgentFile().written) sessionLog().write("kiro-agent-file", { written: true });
+              } catch (error) {
+                sessionLog().write("kiro-agent-file-failed", { error: error instanceof Error ? error.message : String(error) });
+              }
+            }
             try {
               await withAcp(agent, options.cwd || process.cwd(), acpController.signal, async (ctx, capabilities) => {
                 if (tools.length > 0) {
@@ -205,6 +213,18 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 };
                 armWatchdog();
                 try {
+                  if (agent.capabilities?.kiroAgentMode) {
+                    const configOptions = session.newSessionResponse.configOptions;
+                    const modeOption = kiroModeOption(configOptions);
+                    if (modeOption) {
+                      await ctx.request(acp.methods.agent.session.setConfigOption, {
+                        sessionId: session.sessionId, configId: modeOption.id, value: KIRO_AGENT_NAME,
+                      }, { cancellationSignal: acpController.signal });
+                    } else {
+                      const offered = configOptions?.find(option => option.id === "mode" || option.category === "mode");
+                      sessionLog().write("mode-not-locked", { modes: selectValues(offered) });
+                    }
+                  }
                   const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
                   if (selectedModel && modelOption?.type === "select") {
                     await ctx.request(acp.methods.agent.session.setConfigOption, {
@@ -268,6 +288,14 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
               : error instanceof Error ? error.message : String(error);
             if (!aborted && !stalled && agent.capabilities?.limitRecognition) {
               recordLimitVerdict(agent, message, error, options.sessionId, noticeContext);
+            }
+            if (!aborted && !stalled && agent.capabilities?.kiroLimitRecognition) {
+              const original = error instanceof AgentRunError ? error.cause : error;
+              const verdict = classifyKiroFailure(original);
+              if (verdict.kind === "usage-limit") {
+                applyKiroLimit(message, verdict);
+                sessionLog().write("limit-verdict", { verdict: "usage-limit", agent: "kiro", period: verdict.period, errorTexts: agentErrorTexts(original) });
+              }
             }
             writer.fail(aborted);
           } finally {

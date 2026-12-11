@@ -21,6 +21,13 @@ export type PresetCapabilities = {
    * on every path. For agents that would otherwise run shell commands and edits outside OMP.
    */
   bridgeOnlyPermissions?: boolean;
+  /**
+   * Kiro: maintain the locked-down Kiro agent `omp-acp-provider` (only OMP's tools) and select it as each
+   * session's mode.
+   */
+  kiroAgentMode?: boolean;
+  /** Kiro: recognize Kiro's usage-limit errors, so OMP's fallback can switch model. */
+  kiroLimitRecognition?: boolean;
 };
 
 export type AgentConfig = {
@@ -82,7 +89,7 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   goose: { id: "goose", name: "Goose", command: "goose", args: ["acp"] },
   kimi: { id: "kimi", name: "Kimi Code", command: "kimi", args: ["acp"], metadataProvider: "moonshot" },
   kiro: { id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: ["acp", "--agent-engine=v3"],
-    capabilities: { bridgeOnlyPermissions: true } },
+    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true } },
   minimax: { id: "minimax", name: "MiniMax Code", command: "mcode", args: ["acp"], metadataProvider: "minimax" },
   mistral: { id: "mistral", name: "Mistral Vibe", command: "vibe-acp", args: [], metadataProvider: "mistral" },
   opencode: { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], metadataProvider: "opencode" },

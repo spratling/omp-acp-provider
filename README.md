@@ -205,6 +205,28 @@ retry:
   directly.
 - Put a spend cap on the fallback provider's side (an OpenRouter key limit, for example).
 
+### Kiro as the fallback
+
+The `kiro` preset runs one-shot: every request starts `kiro-cli` and sends the whole conversation. Three things make that safe
+as a fallback:
+
+- **Only OMP's tools.** The plugin maintains a Kiro agent, `omp-acp-provider` (`~/.kiro/agents/omp-acp-provider.json`), whose
+  only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. It shows up in interactive Kiro's agent
+  list too, where it has no tools of its own; it isn't meant for interactive use. Kiro adds its own settings to the file
+  (`permissions`, `kiroUpgrade`) and keeps a `.bak` copy when it does; the plugin compares only its own fields and rewrites the
+  file only when one of them differs. If Kiro doesn't offer the mode, the session runs in Kiro's default mode and the log
+  shows `mode-not-locked`; the permission rule above still rejects Kiro's built-in tools that ask permission.
+- **Usage limits.** Kiro's "You've reached your <period> usage limit" and "overage limit" errors are reported as usage limits
+  ("Kiro usage limit reached (monthly limit). ..."), so OMP moves to the next model in the chain, e.g.
+  `acp-kiro/kiro/claude-sonnet-5.5: [openrouter/...]`. Kiro names no reset time. The short "using credits faster than your rate
+  limit allows" throttle is left to OMP's retry.
+- **Context size.** Kiro summarizes a session on its own at 80% of the model's context. The plugin reports 128k tokens for Kiro
+  models by default, so OMP compacts long before that; if you set a larger `contextWindow` in `modelOverrides`, keep it under
+  about 75% of the model's real window.
+
+Kiro bills in credits and reports neither tokens nor credits over ACP, so OMP shows Kiro turns as 0 tokens and $0. Kiro's own
+records (`~/.kiro/sessions/`) hold the credits per turn.
+
 ### Claude: the weekly limit
 
 A weekly limit can reset days away. Falling back for that long can cost a lot, so when a weekly limit resets more than
