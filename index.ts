@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema/wire";
-import type { ExtensionAPI, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionAPI, ExtensionContext, ExtensionModelQuery } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AssistantMessage, Model as OmpModel, Tool as OmpTool, ToolCall } from "@oh-my-pi/pi-ai";
+import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, type LimitVerdict } from "./src/limit-classifier";
+import { openSessionLog, type SessionLog } from "./src/session-log";
 import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./src/usage-mapper";
 type ModelMetadataOverride = {
   contextWindow?: number;
@@ -19,6 +21,8 @@ type ModelMetadataOverride = {
 };
 /** What an agent is known to support, set in code on its preset. Not config keys. */
 type PresetCapabilities = {
+  /** The agent is Claude Code, whose usage-limit texts `src/limit-classifier.ts` recognizes. */
+  limitRecognition?: boolean;
   /** The agent reports a run's token counts in `PromptResponse.usage`. */
   tokenUsage?: boolean;
 };
@@ -33,6 +37,10 @@ type AgentConfig = {
   metadataProvider?: string;
   modelOverrides: Record<string, ModelMetadataOverride>;
   capabilities?: PresetCapabilities;
+  /** Inherited environment variables removed before the agent's own `env` is applied. */
+  unsetEnv?: string[];
+  /** Set only for agents with `limitRecognition`. */
+  weeklyStopThresholdMs?: number;
 };
 type Model = {
   id: string; name: string; api: string; provider: string; baseUrl: string;
@@ -48,7 +56,7 @@ const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" | "comm
   auggie: { id: "auggie", name: "Auggie", command: "auggie", args: ["--acp"], env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" } },
   bob: { id: "bob", name: "IBM Bob", command: "bob", args: ["acp"] },
   claude: { id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic",
-    capabilities: { tokenUsage: true } },
+    capabilities: { limitRecognition: true, tokenUsage: true }, unsetEnv: ["CLAUDE_CODE_EXECUTABLE"] },
   cline: { id: "cline", name: "Cline", command: "cline", args: ["--acp"] },
   codebuddy: { id: "codebuddy", name: "CodeBuddy", command: "codebuddy", args: ["--acp"], metadataProvider: "codebuddy" },
   codex: { id: "codex", name: "Codex", command: "codex-acp", args: [], metadataProvider: "openai" },
@@ -63,6 +71,10 @@ const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" | "comm
   opencode: { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], metadataProvider: "opencode" },
   qwen: { id: "qwen", name: "Qwen Code", command: "qwen", args: ["--acp", "--experimental-skills"], metadataProvider: "alibaba" },
 };
+/** A weekly limit whose reset is further away than this stops the run instead of falling back. */
+const DEFAULT_WEEKLY_STOP_THRESHOLD_MS = 12 * 60 * 60 * 1000;
+/** Passed at `session/new` to Claude Code, so a usage limit fails the prompt instead of waiting. */
+const CLAUDE_CODE_SESSION_META = { claudeCode: { options: { settings: { autoContinueAtUsageLimit: false } } } };
 const zeroUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
@@ -356,7 +368,24 @@ function readModelOverrides(value: unknown, label: string): Record<string, Model
   return result;
 }
 
-function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir()}/.omp/agent`, "acp-provider.json")): AgentConfig[] {
+/** OMP's agent directory: `PI_CODING_AGENT_DIR`, or `~/.omp/agent`. */
+function agentDirectory(env: NodeJS.ProcessEnv = process.env): string {
+  return resolve(env.PI_CODING_AGENT_DIR || `${homedir()}/.omp/agent`);
+}
+
+function nonNegativeInteger(value: unknown, fallback: number, label: string): number {
+  const result = value ?? fallback;
+  if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0) {
+    throw new Error(`${label} must be a non-negative integer`);
+  }
+  return result;
+}
+
+function presetFor(id: string): (typeof AUTO_AGENT_PRESETS)[string] | undefined {
+  return Object.hasOwn(AUTO_AGENT_PRESETS, id) ? AUTO_AGENT_PRESETS[id] : undefined;
+}
+
+function readAgents(path = resolve(agentDirectory(), "acp-provider.json")): AgentConfig[] {
   if (!existsSync(path)) return [];
   const data: unknown = JSON.parse(readFileSync(path, "utf8"));
   if (!isRecord(data)) throw new Error(`${path}: expected an object`);
@@ -366,7 +395,7 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
   if (!Array.isArray(configuredAgents)) throw new Error(`${path}: agents must be an array`);
   const agents = new Map<string, AgentConfig>();
   for (const [id, enabled] of Object.entries(auto)) {
-    const preset = AUTO_AGENT_PRESETS[id];
+    const preset = presetFor(id);
     if (!preset || typeof enabled !== "boolean") throw new Error(`${path}: auto.${id} must be a supported ACP name with a boolean value`);
     if (enabled) {
       agents.set(id, {
@@ -376,6 +405,8 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
         maxTokens: DEFAULT_MAX_TOKENS,
         modelOverrides: {},
         ...(preset.capabilities ? { capabilities: { ...preset.capabilities } } : {}),
+        ...(preset.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
+        ...(preset.capabilities?.limitRecognition ? { weeklyStopThresholdMs: DEFAULT_WEEKLY_STOP_THRESHOLD_MS } : {}),
       });
     }
   }
@@ -403,7 +434,14 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
       throw new Error(`${label}.metadataProvider must be a non-empty string`);
     }
     const modelOverrides = readModelOverrides(entry.modelOverrides ?? {}, `${label}.modelOverrides`);
-    const presetCapabilities = Object.hasOwn(AUTO_AGENT_PRESETS, id) ? AUTO_AGENT_PRESETS[id].capabilities : undefined;
+    const preset = presetFor(id);
+    const presetCapabilities = preset?.capabilities;
+    if (entry.weeklyStopThresholdMs !== undefined && !presetCapabilities?.limitRecognition) {
+      throw new Error(`${label}.weeklyStopThresholdMs is only supported for agents with usage-limit recognition (claude)`);
+    }
+    const weeklyStopThresholdMs = presetCapabilities?.limitRecognition
+      ? nonNegativeInteger(entry.weeklyStopThresholdMs, previous?.weeklyStopThresholdMs ?? DEFAULT_WEEKLY_STOP_THRESHOLD_MS, `${label}.weeklyStopThresholdMs`)
+      : undefined;
     agents.set(id, {
       id,
       name: typeof entry.name === "string" && entry.name.trim() ? entry.name : previous?.name ?? id,
@@ -414,6 +452,8 @@ function readAgents(path = resolve(process.env.PI_CODING_AGENT_DIR || `${homedir
       maxTokens: positiveInteger(entry.maxTokens, previous?.maxTokens ?? DEFAULT_MAX_TOKENS, `${label}.maxTokens`),
       modelOverrides: { ...previous?.modelOverrides, ...modelOverrides },
       ...(presetCapabilities ? { capabilities: { ...presetCapabilities } } : {}),
+      ...(preset?.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
+      ...(weeklyStopThresholdMs === undefined ? {} : { weeklyStopThresholdMs }),
       ...(typeof metadataProvider === "string" ? { metadataProvider } : {}),
     });
   }
@@ -772,6 +812,29 @@ function allowPermissionRequest(options: acp.RequestPermissionRequest["options"]
     : { outcome: { outcome: "cancelled" } };
 }
 
+/** `process.env` without the agent's `unsetEnv` names, then the agent's own `env` on top. */
+function agentEnvironment(agent: AgentConfig, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const inherited = { ...env };
+  for (const name of agent.unsetEnv ?? []) delete inherited[name];
+  return { ...inherited, ...agent.env };
+}
+
+/** The wrapper `withAcp` throws: `cause` is the original error, `stderrTail` the agent's last stderr. */
+class AgentRunError extends Error {
+  constructor(message: string, cause: unknown, readonly stderrTail: string) {
+    super(message, { cause });
+    this.name = "AgentRunError";
+  }
+}
+
+/** A run that ended normally with a usage-limit text as its reply. */
+class LimitReplyError extends Error {
+  constructor(readonly verdict: LimitVerdict, text: string) {
+    super(text);
+    this.name = "LimitReplyError";
+  }
+}
+
 async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSignal | undefined,
   run: (connection: acp.ClientConnection["agent"], capabilities: { mcpCapabilities?: { http?: boolean; sse?: boolean } }) => Promise<void>,
   permission: (params: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse>,
@@ -780,7 +843,7 @@ async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSignal | un
   const launch = prepareAgentLaunch(agent, systemPrompt);
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawn(agent.command, launch.args, { cwd, env: { ...process.env, ...agent.env }, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+    child = spawn(agent.command, launch.args, { cwd, env: agentEnvironment(agent), shell: false, stdio: ["pipe", "pipe", "pipe"] });
   } catch (error) {
     launch.cleanup();
     throw error;
@@ -809,7 +872,7 @@ async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSignal | un
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     const stderrSummary = stderrTail.split(/\r?\n/).slice(-5).join("\n").slice(-400);
-    throw new Error(stderrSummary ? `${detail}\nACP stderr (last 5 lines, up to 400 chars):\n${stderrSummary}` : detail, { cause: error });
+    throw new AgentRunError(stderrSummary ? `${detail}\nACP stderr (last 5 lines, up to 400 chars):\n${stderrSummary}` : detail, error, stderrTail);
   } finally {
     signal?.removeEventListener("abort", abort);
     child.kill("SIGTERM");
@@ -851,9 +914,47 @@ async function discover(agent: AgentConfig, cwd: string, modelQuery?: ExtensionM
   return found;
 }
 
+/**
+ * Classifies a failed run of an agent with `limitRecognition`, writes the verdict into the message,
+ * logs it to the OMP session's log, and shows a weekly limit as an error notice.
+ */
+function recordLimitVerdict(agent: AgentConfig, message: AssistantMessage, error: unknown, sessionId: string | undefined,
+  noticeContext: Pick<ExtensionContext, "ui" | "hasUI"> | undefined, log?: SessionLog): void {
+  const original = error instanceof AgentRunError ? error.cause : error;
+  const verdict = error instanceof LimitReplyError ? error.verdict : classifyAgentFailure(original);
+  const sessionLog = log ?? openSessionLog(agentDirectory(), sessionId ?? "unknown-session", agent.id);
+  const stderrTail = error instanceof AgentRunError ? error.stderrTail : undefined;
+  if (verdict.kind !== "usage-limit") {
+    sessionLog.write("limit-verdict", {
+      verdict: "other",
+      errorTexts: agentErrorTexts(original),
+      ...(stderrTail ? { stderrTail } : {}),
+    });
+    return;
+  }
+  const applied = applyLimitVerdict(message, verdict, {
+    weeklyStopThresholdMs: agent.weeklyStopThresholdMs ?? DEFAULT_WEEKLY_STOP_THRESHOLD_MS,
+  });
+  sessionLog.write("limit-verdict", {
+    verdict: "usage-limit",
+    limitKind: verdict.limitKind,
+    ...(verdict.resetAt === undefined ? { resetMissing: true } : { resetAt: new Date(verdict.resetAt).toISOString() }),
+    stopped: applied?.stopped ?? false,
+    source: error instanceof LimitReplyError ? "reply" : "error",
+    errorTexts: error instanceof LimitReplyError ? [error.message] : agentErrorTexts(original),
+    ...(stderrTail ? { stderrTail } : {}),
+  });
+  if (verdict.limitKind === "weekly" && applied && noticeContext?.hasUI) noticeContext.ui.notify(applied.displayText, "error");
+}
+
 export default function ompAcpProvider(pi: ExtensionAPI) {
   let modelQuery: ExtensionModelQuery | undefined;
-  pi.on("session_start", (_event, context) => { modelQuery = context.models; });
+  // streamSimple gets no extension context, so the latest one is kept for notices.
+  let noticeContext: Pick<ExtensionContext, "ui" | "hasUI"> | undefined;
+  pi.on("session_start", (_event, context) => {
+    modelQuery = context.models;
+    noticeContext = context;
+  });
   const agents = readAgents();
   for (const agent of agents) {
     const observedContextWindows = new Map<string, number>();
@@ -919,7 +1020,10 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                     acpController.abort();
                   }, capabilities.mcpCapabilities?.http ? "http" : "stdio");
                 }
-                const builder = ctx.buildSession(options.cwd || process.cwd());
+                const builder = ctx.buildSession({
+                  cwd: options.cwd || process.cwd(), mcpServers: [],
+                  ...(agent.capabilities?.limitRecognition ? { _meta: CLAUDE_CODE_SESSION_META } : {}),
+                });
                 if (bridge) builder.withMcpServer(bridge.mcpServer);
                 const session = await builder.start({ cancellationSignal: acpController.signal });
                 try {
@@ -963,6 +1067,11 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             } catch (error) {
               if (!pendingToolCall || outerSignal?.aborted) throw error;
             }
+            if (agent.capabilities?.limitRecognition && !pendingToolCall) {
+              const finalText = message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
+              const verdict = classifyFinalText(finalText);
+              if (verdict.kind === "usage-limit") throw new LimitReplyError(verdict, finalText);
+            }
             const last = message.content.at(-1);
             if (last?.type === "text") stream.push({ type: "text_end", contentIndex: message.content.length - 1, content: last.text, partial: message });
             if (last?.type === "thinking") stream.push({ type: "thinking_end", contentIndex: message.content.length - 1, content: last.thinking, partial: message });
@@ -985,6 +1094,9 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             const aborted = outerSignal?.aborted === true;
             message.stopReason = aborted ? "aborted" : "error";
             message.errorMessage = error instanceof Error ? error.message : String(error);
+            if (!aborted && agent.capabilities?.limitRecognition) {
+              recordLimitVerdict(agent, message, error, options.sessionId, noticeContext);
+            }
             stream.push({ type: "error", reason: message.stopReason, error: message });
           } finally {
             outerSignal?.removeEventListener("abort", relayAbort);
@@ -999,7 +1111,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
 }
 
 export const __testing = {
-  readAgents, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
+  readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
   codeBuddyLocalStorageDirectory, currentModelProvider,
   flattenPrompt, promptInstructions, composeOmpSystemPrompt, shouldUseOmpSystemPrompt, prepareAgentLaunch, toolNotice, allowPermissionRequest, createOmpToolBridge,
 };

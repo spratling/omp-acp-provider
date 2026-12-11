@@ -385,7 +385,7 @@ describe("ACP provider config and prompt", () => {
     try {
       writeFileSync(path, JSON.stringify({ auto: { claude: true, codex: true } }));
       const auto = __testing.readAgents(path);
-      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ tokenUsage: true });
+      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, tokenUsage: true });
       expect(auto.find(agent => agent.id === "codex")?.capabilities).toBeUndefined();
       writeFileSync(path, JSON.stringify({ agents: [
         { id: "claude", command: "custom-claude-acp" },
@@ -393,7 +393,7 @@ describe("ACP provider config and prompt", () => {
         { id: "constructor", command: "agent" },
       ] }));
       const configured = __testing.readAgents(path);
-      expect(configured.map(agent => agent.capabilities)).toEqual([{ tokenUsage: true }, undefined, undefined]);
+      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, tokenUsage: true }, undefined, undefined]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -449,6 +449,144 @@ describe("ACP provider config and prompt", () => {
       expect(result.usage.cost.cacheRead).toBeCloseTo(0.0015, 10);
       expect(result.usage.cost.cacheWrite).toBeCloseTo(0.0015, 10);
       expect(result.usage.cost.total).toBeCloseTo(0.009, 10);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("reads weeklyStopThresholdMs for agents with limit recognition only", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    try {
+      writeFileSync(path, JSON.stringify({ auto: { claude: true } }));
+      expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBe(43_200_000);
+      writeFileSync(path, JSON.stringify({ auto: { claude: true }, agents: [{ id: "claude", weeklyStopThresholdMs: 3_600_000 }] }));
+      expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBe(3_600_000);
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", weeklyStopThresholdMs: 0 }] }));
+      expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBe(0);
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom" }] }));
+      expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBe(43_200_000);
+      for (const bad of [-1, 1.5, "12h"]) {
+        writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", weeklyStopThresholdMs: bad }] }));
+        expect(() => __testing.readAgents(path)).toThrow("weeklyStopThresholdMs must be a non-negative integer");
+      }
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", command: "kiro-cli", weeklyStopThresholdMs: 0 }] }));
+      expect(() => __testing.readAgents(path)).toThrow("weeklyStopThresholdMs is only supported for agents with usage-limit recognition");
+      writeFileSync(path, JSON.stringify({ auto: { kiro: true } }));
+      expect(__testing.readAgents(path)[0]?.weeklyStopThresholdMs).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("removes an inherited CLAUDE_CODE_EXECUTABLE for claude unless its env sets one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    const inherited = { PATH: "/bin", CLAUDE_CODE_EXECUTABLE: "/inherited/claude" };
+    try {
+      writeFileSync(path, JSON.stringify({ auto: { claude: true, kiro: true } }));
+      const [claude, kiro] = __testing.readAgents(path);
+      expect(__testing.agentEnvironment(claude!, inherited)).toEqual({ PATH: "/bin" });
+      expect(__testing.agentEnvironment(kiro!, inherited)).toEqual(inherited);
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "claude-agent-acp", env: { CLAUDE_CODE_EXECUTABLE: "/pinned/claude" } }] }));
+      const [configured] = __testing.readAgents(path);
+      expect(__testing.agentEnvironment(configured!, inherited)).toEqual({ PATH: "/bin", CLAUDE_CODE_EXECUTABLE: "/pinned/claude" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reports Claude usage limits in OMP's form and logs every verdict", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const metaPath = join(dir, "session-new-meta.json");
+    const acpServer = `
+      const readline = require("node:readline");
+      const { writeFileSync } = require("node:fs");
+      const send = value => process.stdout.write(JSON.stringify(value) + "\\n");
+      readline.createInterface({ input: process.stdin }).on("line", line => {
+        const request = JSON.parse(line);
+        if (!("id" in request) || !("method" in request)) return;
+        if (request.method === "initialize") return send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: 1 } });
+        if (request.method === "session/new") {
+          writeFileSync(${JSON.stringify(metaPath)}, JSON.stringify(request.params._meta ?? null));
+          return send({ jsonrpc: "2.0", id: request.id, result: { sessionId: "limit-session" } });
+        }
+        if (request.method !== "session/prompt") return send({ jsonrpc: "2.0", id: request.id, result: {} });
+        const prompt = JSON.stringify(request.params.prompt);
+        const fail = message => send({ jsonrpc: "2.0", id: request.id, error: { code: -32603, message } });
+        if (prompt.includes("five-hour")) return fail("Internal error: You've hit your session limit · resets 11pm (UTC)");
+        if (prompt.includes("far-weekly")) return fail("Internal error: You've hit your weekly limit · resets Jan 2, 3pm (UTC)");
+        if (prompt.includes("reply")) {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "limit-session", update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "You've hit your usage limit" } } } });
+          return send({ jsonrpc: "2.0", id: request.id, result: { stopReason: "end_turn" } });
+        }
+        process.stderr.write("stderr detail\\n");
+        fail("Internal error: API Error: 529 overloaded_error");
+      });
+    `;
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "claude", command: process.execPath, args: ["-e", acpServer] },
+        { id: "other", command: process.execPath, args: ["-e", acpServer] },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      const notices: [string, string | undefined][] = [];
+      let startHandler: ((event: unknown, context: unknown) => void) | undefined;
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: (_event: string, handler: (event: unknown, context: unknown) => void) => { startHandler = handler; },
+      } as unknown as ExtensionAPI);
+      startHandler?.({}, { models: undefined, hasUI: true, ui: { notify: (text: string, type?: string) => { notices.push([text, type]); } } });
+      const run = async (agentId: string, text: string) => {
+        const provider = registrations.get(`acp-${agentId}`);
+        const model = provider?.models?.[0];
+        if (!provider?.streamSimple || !model) throw new Error(`${agentId} was not registered`);
+        return provider.streamSimple(
+          model as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0],
+          { messages: [{ role: "user", content: text }] } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+          { cwd: dir, sessionId: "omp-session/1" } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+        ).result();
+      };
+
+      const fiveHour = await run("claude", "five-hour");
+      expect(fiveHour.stopReason).toBe("error");
+      expect(fiveHour.errorStatus).toBe(429);
+      expect(fiveHour.errorMessage).toMatch(/^Claude usage limit reached \(5-hour limit\), resets \d{4}-\d\d-\d\d 23:00 \S+\. retry-after-ms=\d+$/);
+      expect(fiveHour.errorClassificationMessage).toMatch(/^Claude usage limit reached \(5-hour limit\)\. retry-after-ms=\d+$/);
+      expect(fiveHour.errorId).toBeDefined();
+      expect(JSON.parse(readFileSync(metaPath, "utf8"))).toEqual({ claudeCode: { options: { settings: { autoContinueAtUsageLimit: false } } } });
+
+      const farWeekly = await run("claude", "far-weekly");
+      expect(farWeekly.errorStatus).toBeUndefined();
+      expect(farWeekly.errorMessage).toStartWith("Claude's weekly allowance is used up until 2027-01-02 ");
+      expect(notices).toEqual([[farWeekly.errorMessage!, "error"]]);
+
+      const reply = await run("claude", "reply");
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toBe("Claude usage limit reached (limit).");
+      expect(reply.errorStatus).toBe(429);
+
+      const overloaded = await run("claude", "overloaded");
+      expect(overloaded.errorStatus).toBeUndefined();
+      expect(overloaded.errorMessage).toContain("API Error: 529");
+
+      const otherAgent = await run("other", "five-hour");
+      expect(otherAgent.errorStatus).toBeUndefined();
+      expect(otherAgent.errorMessage).toContain("You've hit your session limit");
+      expect(JSON.parse(readFileSync(metaPath, "utf8"))).toBeNull();
+
+      const log = readFileSync(join(dir, "logs", "acp-provider", "omp-session_1-claude.log"), "utf8").trimEnd().split("\n")
+        .map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(log.map(entry => [entry.event, entry.verdict, entry.limitKind, entry.stopped, entry.source])).toEqual([
+        ["limit-verdict", "usage-limit", "five-hour", false, "error"],
+        ["limit-verdict", "usage-limit", "weekly", true, "error"],
+        ["limit-verdict", "usage-limit", "unknown", false, "reply"],
+        ["limit-verdict", "other", undefined, undefined, undefined],
+      ]);
+      expect(log[2]).toMatchObject({ resetMissing: true });
+      expect(log[3]).toMatchObject({ errorTexts: ["API Error: 529 overloaded_error"] });
+      expect(String(log[3]?.stderrTail)).toContain("stderr detail");
     } finally {
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previous;
