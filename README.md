@@ -92,6 +92,8 @@ An entry whose `id` matches a preset inherits the preset's command, arguments an
 any other agent.
 
 `command` and `args` are started without a shell. The ACP child inherits OMP's environment, and `env` overrides variables.
+Each agent registers under its own OMP API name, `omp-acp-agent-<id>`, which shows in OMP's session records. (Upstream used one
+name for all agents; OMP keeps one stream function per API name, so the last agent registered served every `acp-*` model.)
 `agents` can hold several ACP agents, each with its own `id`, command and options.
 
 CodeBuddy's preset arguments are `codebuddy --acp`. At startup:
@@ -216,30 +218,50 @@ By default every OMP request starts a fresh Claude Code process and replays the 
 `persistentSession: true`, the plugin instead keeps one Claude Code session open per OMP session, so Claude's prompt cache stays
 warm and each request sends only what is new.
 
-It applies to requests from the main OMP session that offer tools. Subagent requests (those with a parent session) and requests
-without tools take the one-shot path, as before.
+It applies to every OMP session's requests that offer tools, subagents included: an OMP subagent is a separate OMP session,
+so it gets its own Claude Code session and never touches the main one. OMP's side requests, which carry a parent session id
+(composer predictions, for example), and requests without tools take the one-shot path, as before.
 
 On the persistent path:
 
-- **Claude Code's built-in tools and auto-compaction are off.** Claude works only through OMP's tools, and OMP's compaction
-  manages the context. Claude Code's settings files are not loaded, and OMP's system prompt replaces Claude Code's.
+- **Claude works only through OMP's tools and context.** Claude Code's built-in tools (Bash, Read, Edit, Task and the rest) are
+  off, so subagents are OMP's, not Claude Code's. Also off: Claude Code's auto-compaction (OMP's compaction manages the context),
+  its settings files, MCP servers from `~/.claude.json` or a project, claude.ai connectors, auto memory, CLAUDE.md files and
+  bundled skills. OMP's system prompt replaces Claude Code's. Claude Code still adds two things of its own: a reminder with the
+  account's email address, and a short environment block (working directory, OS, model, date).
 - **Tool calls are held.** When Claude calls an OMP tool, the call stays open while OMP runs the tool, and the result is returned
   to the same run. A call open longer than `holdLimitMs` (55 minutes) is failed and the Claude Code process is stopped; the next
   request starts a new session with the conversation replayed, including the tool's result.
 - **Reseeds.** The plugin starts a new session, with the conversation replayed, when it can't continue the open one: first use,
   the process died, the last run failed or was stopped, the model, system prompt or tool list changed, or the conversation no
   longer matches what the session has seen (after OMP compacts, for example). Each reseed and its reason is logged.
-- **Idle sessions close.** A session that has served one request closes after 5 minutes idle; after that, after
-  `idleTimeoutMs`. At most 2 sessions per agent are open at once; a third closes the least recently used idle one, or, when both
-  are busy, the request takes the one-shot path.
+- **Idle sessions close.** A session that has served one message (a subagent's task, a one-off question) closes after 5 minutes
+  idle; after that, after `idleTimeoutMs`. Tool results don't count as messages. At most 2 sessions per agent are open at
+  once; a third closes the least recently used idle one, or, when both are busy, the request takes the one-shot path.
 - **Stalls.** A run that sends nothing for OMP's stream idle timeout (`PI_STREAM_IDLE_TIMEOUT_MS`) is cancelled with "ACP
   provider: no update from the agent for <n> minutes". A held tool call doesn't count as a stall.
+
+A held call is answered in the same run, so Claude's prompt cache is reused: after the first message, most of each request is
+read from the cache instead of being sent again, which is both faster and cheaper than the one-shot path.
+
+## Claude: OMP features that send extra requests
+
+Every request to `acp-claude` is a Claude Code run that uses your Claude allowance. Some OMP features send requests of their
+own to the session's model:
+
+- **Composer predictions** (`/settings`, Interaction tab, "Composer Predictions"; on by default). After every turn, OMP asks the
+  session's model to guess your next message and shows it as ghost text. With Claude as the session's model, that is a second
+  full Claude Code run per turn, replaying the whole conversation. Turn it off unless you use the ghost text; OMP has no setting
+  that sends predictions to another model.
+- **Advisor** (`advisor.enabled`, off by default). A second model reviews each turn. Assign a cheap model to the `advisor` role,
+  not an `acp-claude` model, or every review is another Claude run.
 
 ## Which Claude Code runs
 
 `claude-agent-acp` runs the Claude Code bundled with it. An inherited `CLAUDE_CODE_EXECUTABLE` is ignored, so a variable set for
-another tool doesn't change which Claude Code runs. To run another Claude Code (for example a newer native install), set it in
-the agent's `env`:
+another tool doesn't change which Claude Code runs. The bundled one (2.1.83 in `claude-agent-acp` 0.23.1) offers only older
+models, so you will usually want your native install instead. Set it in the agent's `env`, then run `omp models refresh` so
+`/model` lists its models:
 
 ```json
 { "agents": [{ "id": "claude", "env": { "CLAUDE_CODE_EXECUTABLE": "/home/you/.local/bin/claude" } }] }
@@ -253,8 +275,10 @@ given Claude Code honors `autoContinueAtUsageLimit: false` is also version-depen
 
 The plugin writes one JSON-lines log per OMP session and agent to `~/.omp/agent/logs/acp-provider/<session>-<agent>.log`
 (mode `0600`, folder `0700`), and deletes logs older than 7 days. It records limit verdicts, Claude Code's stderr on the
-persistent path, reseeds and their reasons, held calls, and stalls. The logs contain error texts and stderr; check them before
-sharing.
+persistent path, reseeds and their reasons, held calls, permission requests, and stalls. For `claude`, each request also gets a
+`request` line with hashes and counts only (number of messages and tools, hashes of the system prompt and tool list, whether it
+is a side request), never prompt text: it shows why a persistent session reseeded. The logs contain error texts and stderr;
+check them before sharing.
 
 ## Verification
 
