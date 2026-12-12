@@ -30,7 +30,7 @@ export type Plan =
 export type HostLedger = {
   /** OMP's messages the ACP session holds; cleared after a failed run. */
   ledger?: Ledger;
-  /** SHA-256 of the system prompt sent in `_meta.systemPrompt`. */
+  /** SHA-256 of the system prompt the agent profile sends at the head of each session. */
   systemKey?: string;
   /** SHA-256 of the tool list's names, descriptions and schemas, in OMP's order. */
   toolsKey?: string;
