@@ -214,8 +214,12 @@ as a fallback:
   only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. It shows up in interactive Kiro's agent
   list too, where it has no tools of its own; it isn't meant for interactive use. Kiro adds its own settings to the file
   (`permissions`, `kiroUpgrade`) and keeps a `.bak` copy when it does; the plugin compares only its own fields and rewrites the
-  file only when one of them differs. If Kiro doesn't offer the mode, the session runs in Kiro's default mode and the log
-  shows `mode-not-locked`; the permission rule above still rejects Kiro's built-in tools that ask permission.
+  file only when one of them differs. After selecting the agent, the plugin reads the mode back from Kiro's reply: Kiro
+  answers an agent it can't find with no error and stays in its default mode, so the readback is the only check. If Kiro
+  doesn't offer the agent, or reads back another mode, the request fails before anything is sent to Kiro, with "ACP
+  provider: Kiro could not run this session in the agent omp-acp-provider ...", and the log shows `mode-not-locked`. This
+  isn't a usage limit, so with `retry.fallbackOn: usage-limit` OMP doesn't move further down the chain; the turn stops with
+  that error. With `fallbackOn: any` it moves to the next model.
 - **Usage limits.** Kiro's "You've reached your <period> usage limit" and "overage limit" errors are reported as usage limits
   ("Kiro usage limit reached (monthly limit). ..."), so OMP moves to the next model in the chain, e.g.
   `acp-kiro/kiro/claude-sonnet-5.5: [openrouter/...]`. Kiro names no reset time. The short "using credits faster than your rate

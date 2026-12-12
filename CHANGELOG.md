@@ -10,7 +10,9 @@ upstream's.
 - `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
   rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
 - `kiro`: each session runs in the Kiro agent `omp-acp-provider`, which the plugin writes to `~/.kiro/agents/` and whose only
-  tools are OMP's. The log shows `mode-not-locked` when Kiro doesn't offer it.
+  tools are OMP's. The plugin reads the mode back from Kiro's reply, and the request fails before any prompt when Kiro
+  doesn't offer the agent or reports another mode (Kiro accepts an unknown agent without an error); the log shows
+  `mode-not-locked`. Earlier, such a session ran in Kiro's default mode with Kiro's own tools.
 
 ### Added
 
