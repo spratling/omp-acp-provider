@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, kiroModeOption } from "../src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, kiroModeOption, lockKiroMode, ModeLockError } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -48,6 +48,55 @@ describe("Kiro's mode option", () => {
     expect(kiroModeOption([grouped])?.id).toBe("mode");
     expect(kiroModeOption([{ id: "mode", type: "select", options: [{ value: "vibe" }] }])).toBeUndefined();
     expect(kiroModeOption(undefined)).toBeUndefined();
+  });
+});
+
+describe("the Kiro mode lock", () => {
+  const offered = (...values: string[]) => [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: values[0],
+    options: values.map(value => ({ name: value, value })) }] as never;
+  const readback = (value: string | undefined) => async () => ({ configOptions: value === undefined ? [] : offered(value) });
+  const run = async (options: never, setMode: () => Promise<unknown>) => {
+    const events: [string, Record<string, unknown>][] = [];
+    const sets: string[] = [];
+    let error: unknown;
+    try {
+      await lockKiroMode(options, async (configId, value) => { sets.push(`${configId}=${value}`); return setMode() as never; },
+        (event, data) => events.push([event, data]));
+    } catch (caught) { error = caught; }
+    return { events, sets, error };
+  };
+
+  test("passes when the response reads back the agent", async () => {
+    const { events, sets, error } = await run(offered("vibe", "omp-acp-provider"), readback("omp-acp-provider"));
+    expect(error).toBeUndefined();
+    expect(sets).toEqual(["mode=omp-acp-provider"]);
+    expect(events).toEqual([]);
+  });
+
+  test("fails without selecting when the agent isn't offered", async () => {
+    const { events, sets, error } = await run(offered("vibe"), readback("vibe"));
+    expect(error).toBeInstanceOf(ModeLockError);
+    expect(sets).toEqual([]);
+    expect(events).toEqual([["mode-not-locked", { modes: ["vibe"] }]]);
+  });
+
+  test("fails when the response reads back another mode", async () => {
+    const { events, error } = await run(offered("vibe", "omp-acp-provider"), readback("vibe"));
+    expect(error).toBeInstanceOf(ModeLockError);
+    expect((error as ModeLockError).readback).toBe("vibe");
+    expect(events).toEqual([["mode-not-locked", { modes: ["vibe", "omp-acp-provider"], readback: "vibe" }]]);
+  });
+
+  test("fails when the response carries no mode", async () => {
+    const { events, error } = await run(offered("vibe", "omp-acp-provider"), async () => null);
+    expect(error).toBeInstanceOf(ModeLockError);
+    expect(events).toEqual([["mode-not-locked", { modes: ["vibe", "omp-acp-provider"], readback: null }]]);
+  });
+
+  test("fails when no options are offered at all", async () => {
+    const { events, error } = await run(undefined as never, readback("omp-acp-provider"));
+    expect(error).toBeInstanceOf(ModeLockError);
+    expect(events).toEqual([["mode-not-locked", { modes: [] }]]);
   });
 });
 

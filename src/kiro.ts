@@ -79,6 +79,48 @@ export function kiroModeOption(configOptions: readonly ConfigOption[] | null | u
   return selectValues(option).includes(KIRO_AGENT_NAME) ? option : undefined;
 }
 
+/** The mode a `session/set_config_option` response reports, or undefined when it carries no mode option. */
+export function modeReadback(configOptions: readonly ConfigOption[] | null | undefined): string | undefined {
+  const value = configOptions?.find(entry => entry.id === "mode" || entry.category === "mode")?.currentValue;
+  return typeof value === "string" ? value : undefined;
+}
+
+/** The session could not be locked to the Kiro agent `omp-acp-provider`; the request fails before any prompt. */
+export class ModeLockError extends Error {
+  constructor(readonly modes: string[], readonly readback: string | undefined) {
+    super(`ACP provider: Kiro could not run this session in the agent ${KIRO_AGENT_NAME}, which allows only OMP's tools `
+      + `(${modes.includes(KIRO_AGENT_NAME) ? `Kiro reported mode ${JSON.stringify(readback ?? null)}` : modes.length ? "Kiro didn't offer it" : "Kiro offered no modes"}). `
+      + `The request was not sent, so Kiro's built-in tools could not run outside OMP. Check ~/.kiro/agents/${KIRO_AGENT_NAME}.json.`);
+    this.name = "ModeLockError";
+  }
+}
+
+/**
+ * Locks a Kiro session to the agent `omp-acp-provider`, failing closed. Selects it as the session's mode, then reads the
+ * mode back from the response's `configOptions` (check K3: Kiro answers a mode it can't find with no error and leaves
+ * the session in `vibe`, so the readback is the only check). Logs `mode-not-locked` and throws `ModeLockError` when
+ * Kiro doesn't offer the mode or reports another one.
+ */
+export async function lockKiroMode(
+  newSessionOptions: readonly ConfigOption[] | null | undefined,
+  setMode: (configId: string, value: string) => Promise<{ configOptions?: readonly ConfigOption[] | null } | null | undefined>,
+  log: (event: string, data: Record<string, unknown>) => void,
+): Promise<void> {
+  const offered = newSessionOptions?.find(entry => entry.id === "mode" || entry.category === "mode");
+  const modes = selectValues(offered);
+  const option = kiroModeOption(newSessionOptions);
+  if (!option) {
+    log("mode-not-locked", { modes });
+    throw new ModeLockError(modes, undefined);
+  }
+  const response = await setMode(option.id, KIRO_AGENT_NAME);
+  const readback = modeReadback(response?.configOptions);
+  if (readback !== KIRO_AGENT_NAME) {
+    log("mode-not-locked", { modes, readback: readback ?? null });
+    throw new ModeLockError(modes, readback);
+  }
+}
+
 export type KiroLimitVerdict =
   | { kind: "usage-limit"; period: "hourly" | "daily" | "weekly" | "monthly" | "overage" | "unknown"; text: string }
   | { kind: "other" };

@@ -223,7 +223,7 @@ describe("ACP provider config and prompt", () => {
   }
 
   test("rejects Kiro's built-in tools on the one-shot path and logs each one", async () => {
-    await runAsKiro({ prompts: [{ actions: [
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [
       { permission: { title: "echo hi" } }, { permission: { title: "@omp-native-tools/read" } }, { text: "done" },
     ] }] }, ({ reply, records, log }) => {
       expect(reply.stopReason).toBe("stop");
@@ -247,17 +247,52 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
-  test("Kiro: logs mode-not-locked when Kiro doesn't offer the agent, and still runs", async () => {
+  const prompts = (records: Record<string, any>[]) =>
+    records.filter(entry => entry.dir === "in" && entry.message.method === "session/prompt");
+
+  test("Kiro: fails before any prompt when Kiro doesn't offer the agent", async () => {
     await runAsKiro({ modes: ["vibe"], prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records, log }) => {
-      expect(reply.stopReason).toBe("stop");
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toContain("could not run this session in the agent omp-acp-provider");
+      expect(reply.errorMessage).toContain("Kiro didn't offer it");
+      expect(prompts(records)).toHaveLength(0);
       const sets = records.filter(entry => entry.dir === "in" && entry.message.method === "session/set_config_option");
-      expect(sets.map(entry => entry.message.params.configId)).toEqual(["model"]);
+      expect(sets).toHaveLength(0);
       expect(log).toContain('"event":"mode-not-locked","modes":["vibe"]');
     });
   });
 
+  test("Kiro: fails before any prompt when the mode reads back as another one", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], modeReadback: "stay", prompts: [{ actions: [{ text: "done" }] }] },
+      ({ reply, records, log }) => {
+        expect(reply.stopReason).toBe("error");
+        expect(reply.errorMessage).toContain('Kiro reported mode "vibe"');
+        expect(prompts(records)).toHaveLength(0);
+        expect(log).toContain('"event":"mode-not-locked","modes":["vibe","omp-acp-provider"],"readback":"vibe"');
+      });
+  });
+
+  test("Kiro: fails before any prompt when the response carries no mode", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], modeReadback: "none", prompts: [{ actions: [{ text: "done" }] }] },
+      ({ reply, records, log }) => {
+        expect(reply.stopReason).toBe("error");
+        expect(reply.errorMessage).toContain("Kiro reported mode null");
+        expect(prompts(records)).toHaveLength(0);
+        expect(log).toContain('"readback":null');
+      });
+  });
+
+  test("Kiro: fails before any prompt when Kiro offers no modes at all", async () => {
+    await runAsKiro({ prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records, log }) => {
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toContain("Kiro offered no modes");
+      expect(prompts(records)).toHaveLength(0);
+      expect(log).toContain('"event":"mode-not-locked","modes":[]');
+    });
+  });
+
   test("Kiro: a usage-limit error becomes a usage limit OMP can fall back on", async () => {
-    await runAsKiro({ prompts: [{ actions: [{ error: {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [{ error: {
       code: -32000, message: "You've reached your monthly usage limit. Please return next month to continue building.",
       data: { errorType: "UsageLimitReachedError", retryErrorType: "CLIENT_ERROR" },
     } }] }] }, async ({ reply, log }) => {

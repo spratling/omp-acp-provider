@@ -11,7 +11,7 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, KIRO_AGENT_NAME, kiroModeOption, selectValues } from "./src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, lockKiroMode } from "./src/kiro";
 import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
@@ -214,16 +214,13 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 armWatchdog();
                 try {
                   if (agent.capabilities?.kiroAgentMode) {
-                    const configOptions = session.newSessionResponse.configOptions;
-                    const modeOption = kiroModeOption(configOptions);
-                    if (modeOption) {
-                      await ctx.request(acp.methods.agent.session.setConfigOption, {
-                        sessionId: session.sessionId, configId: modeOption.id, value: KIRO_AGENT_NAME,
-                      }, { cancellationSignal: acpController.signal });
-                    } else {
-                      const offered = configOptions?.find(option => option.id === "mode" || option.category === "mode");
-                      sessionLog().write("mode-not-locked", { modes: selectValues(offered) });
-                    }
+                    await lockKiroMode(
+                      session.newSessionResponse.configOptions,
+                      (configId, value) => ctx.request(acp.methods.agent.session.setConfigOption, {
+                        sessionId: session.sessionId, configId, value,
+                      }, { cancellationSignal: acpController.signal }),
+                      (event, data) => sessionLog().write(event, data),
+                    );
                   }
                   const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
                   if (selectedModel && modelOption?.type === "select") {

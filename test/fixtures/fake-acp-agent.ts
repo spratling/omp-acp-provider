@@ -34,6 +34,12 @@ type Script = {
   ignoreCancel?: boolean;
   /** Offers a `mode` select config option with these values, as Kiro does for its agents. */
   modes?: string[];
+  /**
+   * What a `set_config_option` response reports for the mode (with `modes`). `kiro` (default): as kiro-cli 3.10.2 does,
+   * the requested mode if offered, otherwise the mode stays as it was, with no error. `stay`: the mode never changes.
+   * `none`: the response carries no config options.
+   */
+  modeReadback?: "kiro" | "stay" | "none";
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
@@ -45,6 +51,7 @@ const pendingClientRequests = new Map<number, (result: unknown) => void>();
 let sessionCounter = 0;
 let mcp: { url: string; headers: Record<string, string> } | undefined;
 let mcpInitialized = false;
+let currentMode: string | undefined;
 
 function takePromptIndex(): number {
   const index = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) : 0;
@@ -187,6 +194,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         ?.find(server => server.name === "omp-native-tools" && server.type === "http");
       mcp = fromMeta ?? (fromAcp ? { url: fromAcp.url!, headers: Object.fromEntries((fromAcp.headers ?? []).map(h => [h.name, h.value])) } : undefined);
       mcpInitialized = false;
+      currentMode = script.modes?.[0];
       sessionCounter += 1;
       send({ jsonrpc: "2.0", id: message.id, result: {
         sessionId: `fake-session-${sessionCounter}`,
@@ -199,9 +207,18 @@ createInterface({ input: process.stdin }).on("line", line => {
       } });
       return;
     }
-    case "session/set_config_option":
-      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [] } });
+    case "session/set_config_option": {
+      const params = message.params as { configId?: string; value?: string };
+      const readback = script.modeReadback ?? "kiro";
+      if (!script.modes || params.configId !== "mode" || readback === "none") {
+        send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [] } });
+        return;
+      }
+      if (readback === "kiro" && params.value !== undefined && script.modes.includes(params.value)) currentMode = params.value;
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [{ id: "mode", name: "Mode", category: "mode", type: "select",
+        currentValue: currentMode, options: script.modes.map(value => ({ name: value, value })) }] } });
       return;
+    }
     case "session/prompt": {
       const sessionId = String(params.sessionId);
       if (active) {
