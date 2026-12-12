@@ -3,6 +3,16 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## 0.3.1 - 2026-12-12
+
+### Removed
+
+- `kiro`: learning context windows. Kiro's context breakdown counts tokens with its own estimate while its percentage uses the
+  model's real count, so the estimated window varied with the content (510k to 1,100k for grok-4.7 in one session) and could
+  show a wrong "Restart OMP" warning. The plugin now uses only the measured list shipped with it, 128k for other models, and
+  `modelOverrides`. It no longer reads or writes `~/.omp/agent/acp-provider/kiro-context-learned.json`; that file can be
+  deleted.
+
 ## 0.3.0 - 2026-12-11
 
 ### Changed

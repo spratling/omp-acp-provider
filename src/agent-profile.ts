@@ -51,8 +51,6 @@ export type AgentProfile = {
    * host reports `contextTokens` scaled from the percentage instead of `usage_update`. Not used by Claude.
    */
   onSessionInfo?(update: unknown, state: ContextPercentState): ContextPercentState;
-  /** The model's window estimated from a `session_info_update`, already scaled to the share the plugin uses. */
-  learnWindow?(update: unknown): number | undefined;
   /** The credits the ACP session has used so far, from an update that reports them (Kiro). */
   sessionCredits?(update: unknown): number | undefined;
   /** A held call's result with more text than this reseeds with `result-too-large` instead of being answered. */

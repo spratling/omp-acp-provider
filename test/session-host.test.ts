@@ -705,15 +705,6 @@ describe("SessionHost with Kiro's profile", () => {
     expect(env.logEvents().find(entry => entry.event === "result-too-large")).toMatchObject({ chars: 29_013, limit: 29_000 });
   });
 
-  test("a window is learned only after the model's first output, and passed on with the session's window", async () => {
-    const learned: [string, number, number][] = [];
-    const env = setupKiro({ prompts: [{ actions: [
-      { sessionInfo: { percent: 1, tokens: 9_000 } }, { text: "hi" }, { sessionInfo: { percent: 2, tokens: 20_000 } },
-    ] }] });
-    await kiroRequest(env.makeHost({ onLearnedWindow: (model, window, sessionWindow) => learned.push([model, window, sessionWindow]) }), [user("a")]);
-    expect(learned).toEqual([["sonnet", 750_000, 200_000]]);
-  });
-
   test("credits: each step reports the increase in Kiro's running total, so a run's credits land on its last step", async () => {
     const env = setupKiro({ prompts: [
       { actions: [{ call: { name: "read", arguments: {} }, echo: true }, { text: " done" }, { sessionCredits: 0.12 }] },
