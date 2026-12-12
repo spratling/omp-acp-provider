@@ -87,9 +87,9 @@ Entries in `agents` take these keys:
 | `holdLimitMs` | `3300000` (55 min) | `claude` and `kiro` only. How long a tool call may run while the session waits for it. Minimum `60000`. |
 | `idleTimeoutMs` | `3600000` (60 min) | `claude` and `kiro` only. How long an idle persistent session stays open. |
 
-An entry whose `id` matches a preset inherits the preset's command, arguments and Claude-specific behavior, so
-`{ "id": "claude", "persistentSession": false }` is enough to turn persistent sessions off. `weeklyStopThresholdMs` is rejected on
-any agent but `claude`, and the last three keys on any agent but `claude` and `kiro`.
+An entry whose `id` matches a preset inherits the preset's command, arguments and Claude-specific behavior, with or without
+`auto`, so `{ "id": "claude", "persistentSession": false }` is enough to turn persistent sessions off.
+`weeklyStopThresholdMs` is rejected on any agent but `claude`, and the last three keys on any agent but `claude` and `kiro`.
 
 `command` and `args` are started without a shell. The ACP child inherits OMP's environment, and `env` overrides variables.
 Each agent registers under its own OMP API name, `omp-acp-agent-<id>`, which shows in OMP's session records. (Upstream used one
@@ -215,7 +215,7 @@ fallback, on both paths:
   `~/.kiro`. Your Kiro skills, steering files, custom agents, plugins and settings don't reach OMP sessions, and OMP's sessions
   are stored there instead of among yours. Kiro's login is stored elsewhere, so it works unchanged. To use another directory,
   set `KIRO_HOME` in the `kiro` entry's `env` (an absolute path that doesn't contain your home directory; Kiro ignores any
-  other and falls back to `~/.kiro`).
+  other and falls back to `~/.kiro`, so the plugin rejects one when it reads its configuration).
 - **Only OMP's tools.** The plugin maintains a Kiro agent, `omp-acp-provider` (`agents/omp-acp-provider.json` in its Kiro
   home), whose only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. Earlier versions wrote it to
   `~/.kiro/agents`, where it showed in your interactive agent list; the plugin removes that file, and Kiro's `.bak` of it, the

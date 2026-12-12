@@ -52,6 +52,13 @@ type Script = {
   kiroTruncateResults?: boolean;
   /** As Kiro does: a second `session/prompt` while one runs cancels the running one, then runs. */
   kiroCancelOnSecondPrompt?: boolean;
+  /**
+   * Never answers one request for `method` (and, if given, `configId`): the first, or the one after `skip` others,
+   * counted across every process started with the script. The rest are answered as usual.
+   */
+  hang?: { method: string; configId?: string; skip?: number };
+  /** Answers every request for this method with a JSON-RPC error. */
+  failMethod?: string;
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
@@ -69,6 +76,16 @@ function takePromptIndex(): number {
   const index = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) : 0;
   writeFileSync(counterPath, String(index + 1));
   return index;
+}
+
+/** Whether this request is the one `hang` names, counting matches in a file next to the record file. */
+function takeHang(method: string | undefined, params: Record<string, unknown>): boolean {
+  const hang = script.hang;
+  if (!hang || method !== hang.method || (hang.configId !== undefined && params.configId !== hang.configId)) return false;
+  const countPath = `${script.record}.hang`;
+  const seen = existsSync(countPath) ? Number(readFileSync(countPath, "utf8")) : 0;
+  writeFileSync(countPath, String(seen + 1));
+  return seen === (hang.skip ?? 0);
 }
 
 function update(sessionId: string, value: Record<string, unknown>) {
@@ -222,6 +239,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     return;
   }
   const params = message.params ?? {};
+  if (takeHang(message.method, params)) return;
+  if (message.method !== undefined && message.method === script.failMethod) {
+    send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: `fake agent: ${message.method} failed` } });
+    return;
+  }
   switch (message.method) {
     case "initialize":
       send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });

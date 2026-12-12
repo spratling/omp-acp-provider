@@ -800,6 +800,62 @@ describe("ACP provider config and prompt", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("an agents[] entry with a preset's id starts from the preset, with or without auto", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    const load = (config: unknown) => {
+      writeFileSync(path, JSON.stringify(config));
+      return __testing.readAgents(path);
+    };
+    try {
+      // The README's example for choosing the Claude Code that runs, with no auto.
+      const readme = load({ agents: [{ id: "claude", env: { CLAUDE_CODE_EXECUTABLE: "/home/you/.local/bin/claude" } }] });
+      expect(readme).toHaveLength(1);
+      expect(readme[0]).toMatchObject({
+        id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic",
+        env: { CLAUDE_CODE_EXECUTABLE: "/home/you/.local/bin/claude" },
+        persistentSession: true, holdLimitMs: 3_300_000, idleTimeoutMs: 3_600_000, weeklyStopThresholdMs: 43_200_000,
+        unsetEnv: ["CLAUDE_CODE_EXECUTABLE"],
+      });
+      expect(load({ agents: [{ id: "claude", command: "x" }] })[0]).toMatchObject({
+        command: "x", name: "Claude Agent", metadataProvider: "anthropic", persistentSession: true,
+      });
+      expect(load({ agents: [{ id: "kiro" }] })[0]).toMatchObject({
+        command: "kiro-cli", args: ["acp", "--agent-engine=v3"], name: "Kiro CLI", persistentSession: true,
+      });
+      expect(load({ agents: [{ id: "claude", persistentSession: false }] })[0]).toMatchObject({
+        command: "claude-agent-acp", persistentSession: false,
+      });
+      const entry = { id: "claude", env: { A: "1" }, holdLimitMs: 600_000 };
+      expect(load({ agents: [entry] })).toEqual(load({ auto: { claude: true }, agents: [entry] }));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("rejects a kiro entry's KIRO_HOME that Kiro would ignore", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    const home = join(dir, "home");
+    mkdirSync(home);
+    const load = (env: Record<string, string>) => {
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", env: { HOME: home, ...env } }] }));
+      return __testing.readAgents(path);
+    };
+    try {
+      expect(() => load({ KIRO_HOME: "kiro-home" })).toThrow("agents[0].env.KIRO_HOME is not an absolute path; Kiro would ignore it");
+      expect(() => load({ KIRO_HOME: dir })).toThrow("agents[0].env.KIRO_HOME is the home directory or contains it");
+      expect(() => load({ KIRO_HOME: ` ${home} ` })).toThrow("is the home directory or contains it");
+      expect(() => load({ KIRO_HOME: "/" })).toThrow("is a filesystem root");
+      expect(load({ KIRO_HOME: join(home, "kiro") })[0]?.env.KIRO_HOME).toBe(join(home, "kiro"));
+      expect(load({ KIRO_HOME: "   " })).toHaveLength(1);
+      // Without the entry's HOME, the home is the plugin's own.
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", env: { KIRO_HOME: dir } }] }));
+      expect(__testing.readAgents(path)).toHaveLength(1);
+      // Only Kiro's entry is checked.
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", env: { KIRO_HOME: "relative" } }] }));
+      expect(__testing.readAgents(path)).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("uses the persistent path only for a main-session request with tools", async () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const previous = process.env.PI_CODING_AGENT_DIR;

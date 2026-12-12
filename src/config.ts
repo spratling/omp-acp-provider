@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 
 export type ModelMetadataOverride = {
   contextWindow?: number;
@@ -159,8 +159,47 @@ export function agentDirectory(env: NodeJS.ProcessEnv = process.env): string {
  * stored elsewhere and is unaffected.
  */
 export function kiroHomeDirectory(agent: Pick<AgentConfig, "env">, env: NodeJS.ProcessEnv = process.env): string {
-  return agent.env.KIRO_HOME?.trim() || join(agentDirectory(env), "acp-provider", "kiro-home");
+  const configured = agent.env.KIRO_HOME?.trim();
+  return configured ? resolve(configured) : join(agentDirectory(env), "acp-provider", "kiro-home");
 }
+
+/** An absolute path with the symlinks of its longest existing prefix resolved, as Kiro does (`realpathTolerant`). */
+function realpathTolerant(path: string): string {
+  const missing: string[] = [];
+  let current = path;
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return path;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+export type KiroHomeRejection = "relative" | "root" | "contains-home";
+
+/**
+ * Why `kiro-cli` would ignore `value` as `KIRO_HOME` and silently use `~/.kiro`, or undefined if it would use it. The
+ * rules of Kiro 3.10.2 (`rejectionReason` in its ACP server): the value must be absolute, and, with symlinks resolved
+ * on both sides, neither a filesystem root nor `home` or a directory containing it. `value` is already trimmed.
+ */
+export function kiroHomeRejection(value: string, home: string): KiroHomeRejection | undefined {
+  if (!isAbsolute(value)) return "relative";
+  const resolved = realpathTolerant(resolve(value));
+  if (parse(resolved).root === resolved) return "root";
+  const homeFromValue = relative(resolved, realpathTolerant(resolve(home)));
+  if (homeFromValue === "" || (!homeFromValue.startsWith("..") && !isAbsolute(homeFromValue))) return "contains-home";
+  return undefined;
+}
+
+const KIRO_HOME_REJECTIONS: Record<KiroHomeRejection, string> = {
+  relative: "is not an absolute path",
+  root: "is a filesystem root",
+  "contains-home": "is the home directory or contains it",
+};
 
 export function nonNegativeInteger(value: unknown, fallback: number, label: string): number {
   const result = value ?? fallback;
@@ -168,6 +207,23 @@ export function nonNegativeInteger(value: unknown, fallback: number, label: stri
     throw new Error(`${label} must be a non-negative integer`);
   }
   return result;
+}
+
+/** The agent `auto.<id>` gives for a preset. */
+function presetAgent(preset: (typeof AUTO_AGENT_PRESETS)[string]): AgentConfig {
+  return {
+    id: preset.id, name: preset.name, command: preset.command, args: [...preset.args], env: {},
+    metadataProvider: preset.metadataProvider,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    maxTokens: DEFAULT_MAX_TOKENS,
+    modelOverrides: {},
+    ...(preset.capabilities ? { capabilities: { ...preset.capabilities } } : {}),
+    ...(preset.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
+    ...(preset.capabilities?.limitRecognition ? { weeklyStopThresholdMs: DEFAULT_WEEKLY_STOP_THRESHOLD_MS } : {}),
+    ...(preset.capabilities?.persistentSession
+      ? { persistentSession: true, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
+      : {}),
+  };
 }
 
 export function presetFor(id: string): (typeof AUTO_AGENT_PRESETS)[string] | undefined {
@@ -186,21 +242,7 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
   for (const [id, enabled] of Object.entries(auto)) {
     const preset = presetFor(id);
     if (!preset || typeof enabled !== "boolean") throw new Error(`${path}: auto.${id} must be a supported ACP name with a boolean value`);
-    if (enabled) {
-      agents.set(id, {
-        id: preset.id, name: preset.name, command: preset.command, args: [...preset.args], env: {},
-        metadataProvider: preset.metadataProvider,
-        contextWindow: DEFAULT_CONTEXT_WINDOW,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        modelOverrides: {},
-        ...(preset.capabilities ? { capabilities: { ...preset.capabilities } } : {}),
-        ...(preset.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
-        ...(preset.capabilities?.limitRecognition ? { weeklyStopThresholdMs: DEFAULT_WEEKLY_STOP_THRESHOLD_MS } : {}),
-        ...(preset.capabilities?.persistentSession
-          ? { persistentSession: true, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
-          : {}),
-      });
-    }
+    if (enabled) agents.set(id, presetAgent(preset));
   }
   const configuredIds = new Set<string>();
   for (const [index, entry] of configuredAgents.entries()) {
@@ -211,7 +253,9 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
       throw new Error(`${label}.id must be unique and contain only letters, digits, _ or -`);
     }
     configuredIds.add(id);
-    const previous = agents.get(id);
+    // An entry with a preset's id starts from what `auto.<id>` gives, whether or not `auto.<id>` is on.
+    const preset = presetFor(id);
+    const previous = agents.get(id) ?? (preset ? presetAgent(preset) : undefined);
     const command = entry.command ?? previous?.command;
     if (typeof command !== "string" || !command.trim()) throw new Error(`${label}.command is required`);
     const rawArgs = entry.args ?? previous?.args ?? [];
@@ -221,12 +265,19 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
       throw new Error(`${label}.env must map names to strings`);
     }
     const env = Object.fromEntries(Object.entries(rawEnv).map(([key, value]) => [key, value as string]));
+    const kiroHome = preset?.capabilities?.kiroAgentMode ? env.KIRO_HOME?.trim() : undefined;
+    if (kiroHome) {
+      // The home Kiro's process sees: the entry's own HOME, if it sets one.
+      const rejection = kiroHomeRejection(kiroHome, env.HOME || homedir());
+      if (rejection) {
+        throw new Error(`${label}.env.KIRO_HOME ${KIRO_HOME_REJECTIONS[rejection]}; Kiro would ignore it and use ~/.kiro instead`);
+      }
+    }
     const metadataProvider = entry.metadataProvider ?? previous?.metadataProvider;
     if (metadataProvider !== undefined && (typeof metadataProvider !== "string" || !metadataProvider.trim())) {
       throw new Error(`${label}.metadataProvider must be a non-empty string`);
     }
     const modelOverrides = readModelOverrides(entry.modelOverrides ?? {}, `${label}.modelOverrides`);
-    const preset = presetFor(id);
     const presetCapabilities = preset?.capabilities;
     if (entry.weeklyStopThresholdMs !== undefined && !presetCapabilities?.limitRecognition) {
       throw new Error(`${label}.weeklyStopThresholdMs is only supported for agents with usage-limit recognition (claude)`);

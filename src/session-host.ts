@@ -114,11 +114,18 @@ export class SessionHost implements ProviderSessionState {
   #unreportedCredits = 0;
   #closed = false;
   #generation = 0;
+  /**
+   * Set while an agent is starting or the resume path selects a model: steps a teardown or an abort must be able to
+   * stop, since no prompt is outstanding yet. `#teardown` aborts it, which also stops a process still in `initialize`.
+   */
+  #startup?: AbortController;
   #process?: AgentProcess;
   #session?: ActiveSession;
   #bridge?: HoldToolBridge;
   #model: string | undefined;
   #modelConfigId: string | undefined;
+  /** The model option's value when the session was created: the agent's default, which the bare model returns to. */
+  #defaultModel: string | undefined;
   #outstanding = 0;
   #handoverPending = false;
   #runUsage: Record<string, number> | undefined;
@@ -193,16 +200,24 @@ export class SessionHost implements ProviderSessionState {
 
     let outcome: Outcome;
     try {
-      await this.#begin(model, context, messages, selected);
+      // A request aborted before it started sends nothing and starts no agent.
+      if (!current.settled) {
+        this.#armWatchdog();
+        await this.#begin(model, context, messages, selected);
+      }
       for (;;) {
         this.#armWatchdog();
         outcome = await outcomeWaiter.promise;
         if (outcome.kind !== "reseed") break;
         bind();
+        this.#armWatchdog();
         await this.#reseed(outcome.reason, model, context, messages, selected);
       }
     } catch (error) {
-      outcome = { kind: "error", error };
+      // An abort, stall or close that ended the request first keeps its outcome (and `aborted`).
+      current.resolve({ kind: "error", error });
+      const settled = await outcomeWaiter.promise;
+      outcome = settled.kind === "reseed" ? { kind: "error", error } : settled;
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
       this.#clearWatchdog();
@@ -297,7 +312,19 @@ export class SessionHost implements ProviderSessionState {
       await this.#reseed("run-failed", model, context, messages, selected);
       return;
     }
-    if (selected !== this.#model) await this.#setModel(selected);
+    if (selected !== this.#model) {
+      // Under `#startup`, so an abort or stall while the agent doesn't answer tears the session down, which also
+      // rejects the pending request; the next request reseeds.
+      const startup = new AbortController();
+      this.#startup = startup;
+      this.#armWatchdog();
+      try {
+        await this.#setModel(selected);
+      } finally {
+        if (this.#startup === startup) this.#startup = undefined;
+      }
+      if (!this.#current || this.#current.settled) return;
+    }
     this.#sendPrompt(inputPromptBlocks(plan.input));
   }
 
@@ -309,75 +336,101 @@ export class SessionHost implements ProviderSessionState {
     this.#credits = { total: 0, reported: 0 };
     this.#options.onReseed?.(reason, contextPercent);
     await this.#teardown(`Reseeded: ${reason}`);
+    // An abort or close that came while the teardown waited for the old process found no startup to stop.
+    if (this.#closed || !this.#current || this.#current.settled) throw new Error(CLOSED_ERROR);
+    // Armed here too: a reseed from a tool-result request held a call until the teardown, and the watchdog
+    // doesn't run while a call is held.
+    this.#armWatchdog();
     const generation = this.#generation;
-    const tools = [...(context.tools ?? [])];
-    const systemPrompt = composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true);
-    this.#profile.prepare?.({ agent: this.#options.agent, log: this.#options.log });
-    this.#bridge = await createHoldToolBridge(tools, {
-      onCall: call => this.#onCall(generation, call),
-      onCallDropped: call => this.#onCallDropped(generation, call),
-      ...(this.#options.keepaliveMs === undefined ? {} : { keepaliveMs: this.#options.keepaliveMs }),
-    });
-    const agentProcess = await startAgent(this.#options.agent, this.#options.cwd, {
-      detached: true,
-      log: this.#options.log,
-      onPermission: async params => {
-        const { response, allowed } = allowBridgePermission(params);
-        const meta = (params.toolCall as { _meta?: unknown })._meta;
-        this.#options.log.write(allowed ? "permission-allowed" : "permission-denied", {
-          title: params.toolCall.title ?? null,
-          kind: params.toolCall.kind ?? null,
-          options: params.options.map(option => option.kind),
-          ...(meta === undefined ? {} : { meta }),
-        });
-        return response;
-      },
-    });
-    if (generation !== this.#generation || this.#closed) {
-      await agentProcess.stop();
-      throw new Error(CLOSED_ERROR);
+    const startup = new AbortController();
+    this.#startup = startup;
+    try {
+      const tools = [...(context.tools ?? [])];
+      const systemPrompt = composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true);
+      this.#profile.prepare?.({ agent: this.#options.agent, log: this.#options.log });
+      const bridge = await createHoldToolBridge(tools, {
+        onCall: call => this.#onCall(generation, call),
+        onCallDropped: call => this.#onCallDropped(generation, call),
+        ...(this.#options.keepaliveMs === undefined ? {} : { keepaliveMs: this.#options.keepaliveMs }),
+      });
+      if (generation !== this.#generation || this.#closed) {
+        await bridge.close();
+        throw new Error(CLOSED_ERROR);
+      }
+      this.#bridge = bridge;
+      const agentProcess = await startAgent(this.#options.agent, this.#options.cwd, {
+        detached: true,
+        log: this.#options.log,
+        signal: startup.signal,
+        onPermission: async params => {
+          const { response, allowed } = allowBridgePermission(params);
+          const meta = (params.toolCall as { _meta?: unknown })._meta;
+          this.#options.log.write(allowed ? "permission-allowed" : "permission-denied", {
+            title: params.toolCall.title ?? null,
+            kind: params.toolCall.kind ?? null,
+            options: params.options.map(option => option.kind),
+            ...(meta === undefined ? {} : { meta }),
+          });
+          return response;
+        },
+      });
+      if (generation !== this.#generation || this.#closed) {
+        await agentProcess.stop();
+        throw new Error(CLOSED_ERROR);
+      }
+      this.#process = agentProcess;
+      this.#options.log.write("process-start", { pid: agentProcess.pid ?? null });
+      if (agentProcess.agentInfo) {
+        this.#options.log.write("agent-version", { name: agentProcess.agentInfo.name, version: agentProcess.agentInfo.version });
+      }
+      void agentProcess.exited.then(exit => this.#onExit(generation, exit));
+      const builder = agentProcess.connection.agent.buildSession({
+        cwd: this.#options.cwd,
+        ...this.#profile.sessionParams({
+          bridge, systemPrompt, contextWindow: model.contextWindow, holdLimitMs: this.#options.holdLimitMs,
+        }),
+      });
+      const session = await builder.start();
+      if (generation !== this.#generation) {
+        session.dispose();
+        throw new Error(CLOSED_ERROR);
+      }
+      this.#session = session;
+      this.#options.log.write("session-created", { acpSessionId: session.sessionId });
+      await this.#profile.afterSessionCreated({
+        agent: this.#options.agent, connection: agentProcess.connection.agent, sessionId: session.sessionId,
+        newSession: session.newSessionResponse, log: this.#options.log,
+      });
+      if (generation !== this.#generation) throw new Error(CLOSED_ERROR);
+      const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
+      this.#modelConfigId = modelOption?.id;
+      this.#defaultModel = typeof modelOption?.currentValue === "string" ? modelOption.currentValue : undefined;
+      this.#model = undefined;
+      this.state = "open";
+      recordReseed(this.ledger, systemKeyOf(systemPrompt), toolsKeyOf(tools));
+      void this.#readUpdates(generation, session);
+      if (selected !== undefined) await this.#setModel(selected);
+      if (generation !== this.#generation) throw new Error(CLOSED_ERROR);
+      this.#sendPrompt(this.#profile.seedBlocks(systemPrompt, messages));
+    } catch (error) {
+      // A failed start stops what it created at once; a teardown that cancelled it already did.
+      if (generation === this.#generation) await this.#teardown("Startup failed", "dead");
+      throw error;
+    } finally {
+      if (this.#startup === startup) this.#startup = undefined;
     }
-    this.#process = agentProcess;
-    this.#options.log.write("process-start", { pid: agentProcess.pid ?? null });
-    if (agentProcess.agentInfo) {
-      this.#options.log.write("agent-version", { name: agentProcess.agentInfo.name, version: agentProcess.agentInfo.version });
-    }
-    void agentProcess.exited.then(exit => this.#onExit(generation, exit));
-    const builder = agentProcess.connection.agent.buildSession({
-      cwd: this.#options.cwd,
-      ...this.#profile.sessionParams({
-        bridge: this.#bridge, systemPrompt, contextWindow: model.contextWindow, holdLimitMs: this.#options.holdLimitMs,
-      }),
-    });
-    const session = await builder.start();
-    if (generation !== this.#generation) {
-      session.dispose();
-      throw new Error(CLOSED_ERROR);
-    }
-    this.#session = session;
-    this.#options.log.write("session-created", { acpSessionId: session.sessionId });
-    await this.#profile.afterSessionCreated({
-      connection: agentProcess.connection.agent, sessionId: session.sessionId,
-      newSession: session.newSessionResponse, log: this.#options.log,
-    });
-    if (generation !== this.#generation) throw new Error(CLOSED_ERROR);
-    const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
-    this.#modelConfigId = modelOption?.id;
-    this.#model = undefined;
-    this.state = "open";
-    recordReseed(this.ledger, systemKeyOf(systemPrompt), toolsKeyOf(tools));
-    void this.#readUpdates(generation, session);
-    if (selected !== undefined) await this.#setModel(selected);
-    this.#sendPrompt(this.#profile.seedBlocks(systemPrompt, messages));
   }
 
+  /** Selects `selected`, or for the bare model (undefined) after an explicit one, the model the session started with. */
   async #setModel(selected: string | undefined): Promise<void> {
-    if (selected === undefined || !this.#modelConfigId || !this.#session || !this.#process) return;
+    if (!this.#modelConfigId || !this.#session || !this.#process) return;
+    const value = selected ?? (this.#model !== undefined ? this.#defaultModel : undefined);
+    if (value === undefined) return;
     await this.#process.connection.agent.request(acp.methods.agent.session.setConfigOption, {
-      sessionId: this.#session.sessionId, configId: this.#modelConfigId, value: selected,
+      sessionId: this.#session.sessionId, configId: this.#modelConfigId, value,
     });
     this.#model = selected;
-    this.#options.log.write("model-set", { model: selected });
+    this.#options.log.write("model-set", { model: value, ...(selected === undefined ? { restored: true } : {}) });
   }
 
   #sendPrompt(blocks: PromptBlock[]): void {
@@ -631,6 +684,8 @@ export class SessionHost implements ProviderSessionState {
   /** Stops the process and bridge of the current generation. */
   async #teardown(reason: string, state: HostState = this.state): Promise<void> {
     this.#generation += 1;
+    this.#startup?.abort();
+    this.#startup = undefined;
     this.#failOpenCalls(`The ACP session was reset (${reason}).`);
     this.#resetRun();
     const agentProcess = this.#process;
@@ -650,6 +705,18 @@ export class SessionHost implements ProviderSessionState {
   async #abort(error: Error, aborted: boolean): Promise<void> {
     const current = this.#current;
     if (!current || current.settled || this.#aborting) return;
+    if (this.#startup) {
+      // No prompt is outstanding: stopping the agent is the only way to stop the startup or the model selection.
+      // The request ends first, so the error the interrupted startup throws doesn't replace this one. `#aborting`
+      // isn't set: it guards a running prompt's outcome, and `step` may return, and the next request start, before
+      // this teardown has finished.
+      this.#failOpenCalls("The OMP request was aborted.");
+      clear(this.ledger);
+      current.resolve({ kind: "error", error, aborted });
+      this.#options.log.write("startup-aborted", { aborted });
+      await this.#teardown("request aborted during startup", "dead");
+      return;
+    }
     this.#aborting = true;
     try {
       this.#failOpenCalls("The OMP request was aborted.");

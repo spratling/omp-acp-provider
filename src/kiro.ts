@@ -42,6 +42,11 @@ export function kiroAgentsDirectory(agent: Pick<AgentConfig, "env">): string {
   return join(kiroHomeDirectory(agent), "agents");
 }
 
+/** The plugin's Kiro agent file, in the plugin's Kiro home. */
+export function kiroAgentFilePath(agent: Pick<AgentConfig, "env">): string {
+  return join(kiroAgentsDirectory(agent), `${KIRO_AGENT_NAME}.json`);
+}
+
 /** Where earlier versions wrote the agent file: the user's own Kiro home. */
 function legacyKiroAgentPath(home = process.env.HOME || homedir()): string {
   return join(home, ".kiro", "agents", `${KIRO_AGENT_NAME}.json`);
@@ -138,10 +143,11 @@ export function modeReadback(configOptions: readonly ConfigOption[] | null | und
 
 /** The session could not be locked to the Kiro agent `omp-acp-provider`; the request fails before any prompt. */
 export class ModeLockError extends Error {
-  constructor(readonly modes: string[], readonly readback: string | undefined) {
+  /** `agentFile` is the plugin's agent file, in the Kiro home it runs Kiro with. */
+  constructor(readonly modes: string[], readonly readback: string | undefined, readonly agentFile: string) {
     super(`ACP provider: Kiro could not run this session in the agent ${KIRO_AGENT_NAME}, which allows only OMP's tools `
       + `(${modes.includes(KIRO_AGENT_NAME) ? `Kiro reported mode ${JSON.stringify(readback ?? null)}` : modes.length ? "Kiro didn't offer it" : "Kiro offered no modes"}). `
-      + `The request was not sent, so Kiro's built-in tools could not run outside OMP. Check ~/.kiro/agents/${KIRO_AGENT_NAME}.json.`);
+      + `The request was not sent, so Kiro's built-in tools could not run outside OMP. Check ${agentFile}.`);
     this.name = "ModeLockError";
   }
 }
@@ -156,19 +162,20 @@ export async function lockKiroMode(
   newSessionOptions: readonly ConfigOption[] | null | undefined,
   setMode: (configId: string, value: string) => Promise<{ configOptions?: readonly ConfigOption[] | null } | null | undefined>,
   log: (event: string, data: Record<string, unknown>) => void,
+  agentFile: string,
 ): Promise<void> {
   const offered = newSessionOptions?.find(entry => entry.id === "mode" || entry.category === "mode");
   const modes = selectValues(offered);
   const option = kiroModeOption(newSessionOptions);
   if (!option) {
     log("mode-not-locked", { modes });
-    throw new ModeLockError(modes, undefined);
+    throw new ModeLockError(modes, undefined, agentFile);
   }
   const response = await setMode(option.id, KIRO_AGENT_NAME);
   const readback = modeReadback(response?.configOptions);
   if (readback !== KIRO_AGENT_NAME) {
     log("mode-not-locked", { modes, readback: readback ?? null });
-    throw new ModeLockError(modes, readback);
+    throw new ModeLockError(modes, readback, agentFile);
   }
 }
 
@@ -265,10 +272,11 @@ type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kir
 export const kiroProfile: AgentProfile = {
   prepare: ({ agent, log }) => prepareKiroHome(agent, log),
   sessionParams: ({ bridge }) => ({ mcpServers: [bridge.mcpServerForAcp()] }),
-  afterSessionCreated: ({ connection, sessionId, newSession, log }) => lockKiroMode(
+  afterSessionCreated: ({ agent, connection, sessionId, newSession, log }) => lockKiroMode(
     newSession.configOptions,
     (configId, value) => connection.request(acp.methods.agent.session.setConfigOption, { sessionId, configId, value }),
     (event, data) => log.write(event, data),
+    kiroAgentFilePath(agent),
   ),
   seedBlocks: (systemPrompt, messages) => [
     { type: "text", text: `${KIRO_SEED_FRAMING}\n\n${systemPrompt}` },

@@ -11,7 +11,7 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { applyKiroLimit, classifyKiroFailure, kiroSessionCredits, lockKiroMode, prepareKiroHome } from "./src/kiro";
+import { applyKiroLimit, classifyKiroFailure, kiroAgentFilePath, kiroSessionCredits, lockKiroMode, prepareKiroHome } from "./src/kiro";
 import { seedKiroWindows } from "./src/kiro-context";
 import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
@@ -246,6 +246,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                         sessionId: session.sessionId, configId, value,
                       }, { cancellationSignal: acpController.signal }),
                       (event, data) => sessionLog().write(event, data),
+                      kiroAgentFilePath(agent),
                     );
                   }
                   const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
