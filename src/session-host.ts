@@ -4,7 +4,7 @@ import type { Message, Model as OmpModel, ProviderSessionState, Tool as OmpTool,
 import {
   AgentRunError, allowBridgePermission, startAgent, type AgentProcess,
 } from "./agent-process";
-import { profileFor, type AgentProfile } from "./agent-profile";
+import { profileFor, type AgentProfile, type ContextPercentState } from "./agent-profile";
 import type { AssistantWriter } from "./assistant-writer";
 import type { AgentConfig } from "./config";
 import { classifyFinalText, LimitReplyError } from "./limit-classifier";
@@ -55,6 +55,8 @@ export type SessionHostOptions = {
   onClosed?: (host: SessionHost) => void;
   /** What differs between agents; defaults to `profileFor(agent)`. */
   profile?: AgentProfile;
+  /** Called on every reseed, with the agent's last context percentage in the session being replaced, if any. */
+  onReseed?: (reason: ReseedReason, contextPercent: number | undefined) => void;
 };
 
 type Outcome =
@@ -94,6 +96,7 @@ export class SessionHost implements ProviderSessionState {
 
   #options: SessionHostOptions;
   #profile: AgentProfile;
+  #contextPercent: ContextPercentState = { compacted: false };
   #closed = false;
   #generation = 0;
   #process?: AgentProcess;
@@ -277,10 +280,14 @@ export class SessionHost implements ProviderSessionState {
 
   async #reseed(reason: ReseedReason, model: StepModel, context: StepContext, messages: Message[], selected: string | undefined): Promise<void> {
     this.#options.log.write("plan", { kind: "reseed", reason });
+    const contextPercent = this.#contextPercent.percent;
+    this.#contextPercent = { compacted: false };
+    this.#options.onReseed?.(reason, contextPercent);
     await this.#teardown(`Reseeded: ${reason}`);
     const generation = this.#generation;
     const tools = [...(context.tools ?? [])];
     const systemPrompt = composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true);
+    this.#profile.prepare?.(this.#options.log);
     this.#bridge = await createHoldToolBridge(tools, {
       onCall: call => this.#onCall(generation, call),
       onCallDropped: call => this.#onCallDropped(generation, call),
@@ -307,6 +314,9 @@ export class SessionHost implements ProviderSessionState {
     }
     this.#process = agentProcess;
     this.#options.log.write("process-start", { pid: agentProcess.pid ?? null });
+    if (agentProcess.agentInfo) {
+      this.#options.log.write("agent-version", { name: agentProcess.agentInfo.name, version: agentProcess.agentInfo.version });
+    }
     void agentProcess.exited.then(exit => this.#onExit(generation, exit));
     const builder = agentProcess.connection.agent.buildSession({
       cwd: this.#options.cwd,
@@ -453,6 +463,9 @@ export class SessionHost implements ProviderSessionState {
         }
         return;
       }
+      case "session_info_update":
+        if (this.#profile.onSessionInfo) this.#contextPercent = this.#profile.onSessionInfo(update, this.#contextPercent);
+        return;
       case "usage_update": {
         if (Number.isInteger(update.size) && update.size > 0) this.#options.onContextWindow?.(this.#observedModelId, update.size);
         const scratch = { contextTokens: undefined } as unknown as Usage;

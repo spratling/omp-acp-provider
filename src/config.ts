@@ -89,7 +89,7 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   goose: { id: "goose", name: "Goose", command: "goose", args: ["acp"] },
   kimi: { id: "kimi", name: "Kimi Code", command: "kimi", args: ["acp"], metadataProvider: "moonshot" },
   kiro: { id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: ["acp", "--agent-engine=v3"],
-    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true } },
+    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true } },
   minimax: { id: "minimax", name: "MiniMax Code", command: "mcode", args: ["acp"], metadataProvider: "minimax" },
   mistral: { id: "mistral", name: "Mistral Vibe", command: "vibe-acp", args: [], metadataProvider: "mistral" },
   opencode: { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], metadataProvider: "opencode" },
@@ -187,7 +187,7 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
         ...(preset.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
         ...(preset.capabilities?.limitRecognition ? { weeklyStopThresholdMs: DEFAULT_WEEKLY_STOP_THRESHOLD_MS } : {}),
         ...(preset.capabilities?.persistentSession
-          ? { persistentSession: false, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
+          ? { persistentSession: true, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
           : {}),
       });
     }
@@ -223,7 +223,7 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
     }
     for (const key of ["persistentSession", "holdLimitMs", "idleTimeoutMs"] as const) {
       if (entry[key] !== undefined && !presetCapabilities?.persistentSession) {
-        throw new Error(`${label}.${key} is only supported for agents with persistent sessions (claude)`);
+        throw new Error(`${label}.${key} is only supported for agents with persistent sessions (claude, kiro)`);
       }
     }
     if (entry.persistentSession !== undefined && typeof entry.persistentSession !== "boolean") {

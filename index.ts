@@ -58,6 +58,32 @@ function recordLimitVerdict(agent: AgentConfig, message: AssistantMessage, error
   if (verdict.limitKind === "weekly" && applied && noticeContext?.hasUI) noticeContext.ui.notify(applied.displayText, "error");
 }
 
+/**
+ * Records a failed run's limit verdict, on both paths, by the agent's capabilities: Claude's texts with
+ * `limitRecognition`, Kiro's errors with `kiroLimitRecognition`.
+ */
+function recordFailure(agent: AgentConfig, message: AssistantMessage, error: unknown, sessionId: string | undefined,
+  noticeContext: Pick<ExtensionContext, "ui" | "hasUI"> | undefined): void {
+  if (agent.capabilities?.limitRecognition) recordLimitVerdict(agent, message, error, sessionId, noticeContext);
+  if (agent.capabilities?.kiroLimitRecognition) {
+    const original = error instanceof AgentRunError ? error.cause : error;
+    const verdict = classifyKiroFailure(original);
+    if (verdict.kind === "usage-limit") {
+      applyKiroLimit(message, verdict);
+      openSessionLog(agentDirectory(), sessionId ?? "unknown-session", agent.id).write("limit-verdict", {
+        verdict: "usage-limit", agent: "kiro", period: verdict.period, errorTexts: agentErrorTexts(original),
+      });
+    }
+  }
+}
+
+/** The notice for a Kiro reseed caused by a message sent while a tool was running (CUJ 2 in the design). */
+function inputDuringHoldNotice(contextPercent: number | undefined): string {
+  const context = contextPercent === undefined ? "" : ` (context ${Math.round(contextPercent)}% full)`;
+  return `Kiro: a message sent while a tool was running restarted the session and replayed the whole conversation${context}. `
+    + "To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.";
+}
+
 /** Request option fields that might tell a subagent's or a side request apart from the main session's. */
 const MARKER_OPTIONS = ["initiatorOverride", "promptCacheKey", "metadata", "requestMetadata", "taskBudget"] as const;
 
@@ -127,6 +153,12 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 idleTimeoutMs: agent.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
                 ...(getStreamIdleTimeoutMs() === undefined ? {} : { streamIdleTimeoutMs: getStreamIdleTimeoutMs() }),
                 onContextWindow: (modelId, size) => observedContextWindows.set(modelId, size),
+                onReseed: (reason, contextPercent) => {
+                  if (reason !== "input-during-hold" || !agent.capabilities?.kiroAgentMode) return;
+                  const text = inputDuringHoldNotice(contextPercent);
+                  log.write("notice", { text });
+                  if (noticeContext?.hasUI) noticeContext.ui.notify(text, "info");
+                },
                 onClosed: closed => {
                   onClosed(closed);
                   log.write("live-hosts", { count: liveHostCount(agent.id), change: "closed" });
@@ -142,9 +174,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   const result = await host.step(model, context, options, writer);
                   if (result.kind === "failed") {
                     message.errorMessage = result.error instanceof Error ? result.error.message : String(result.error);
-                    if (!result.aborted && agent.capabilities?.limitRecognition) {
-                      recordLimitVerdict(agent, message, result.error, sessionId, noticeContext);
-                    }
+                    if (!result.aborted) recordFailure(agent, message, result.error, sessionId, noticeContext);
                     writer.fail(result.aborted);
                   }
                 } catch (error) {
@@ -283,17 +313,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             message.errorMessage = stalled && streamIdleTimeoutMs !== undefined
               ? stallError(streamIdleTimeoutMs)
               : error instanceof Error ? error.message : String(error);
-            if (!aborted && !stalled && agent.capabilities?.limitRecognition) {
-              recordLimitVerdict(agent, message, error, options.sessionId, noticeContext);
-            }
-            if (!aborted && !stalled && agent.capabilities?.kiroLimitRecognition) {
-              const original = error instanceof AgentRunError ? error.cause : error;
-              const verdict = classifyKiroFailure(original);
-              if (verdict.kind === "usage-limit") {
-                applyKiroLimit(message, verdict);
-                sessionLog().write("limit-verdict", { verdict: "usage-limit", agent: "kiro", period: verdict.period, errorTexts: agentErrorTexts(original) });
-              }
-            }
+            if (!aborted && !stalled) recordFailure(agent, message, error, options.sessionId, noticeContext);
             writer.fail(aborted);
           } finally {
             outerSignal?.removeEventListener("abort", relayAbort);
@@ -308,7 +328,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
 }
 
 export const __testing = {
-  readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
+  readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, inputDuringHoldNotice, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
   codeBuddyLocalStorageDirectory, currentModelProvider,
   flattenPrompt, promptInstructions, composeOmpSystemPrompt, shouldUseOmpSystemPrompt, prepareAgentLaunch, toolNotice, allowPermissionRequest, createOmpToolBridge,
 };

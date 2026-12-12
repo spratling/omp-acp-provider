@@ -83,13 +83,13 @@ Entries in `agents` take these keys:
 | `metadataProvider` | none | Provider id used to look up OMP catalog metadata; some presets set it to the matching namespace |
 | `modelOverrides` | `{}` | Per ACP model option id: `contextWindow`, `maxTokens` and `cost` |
 | `weeklyStopThresholdMs` | `43200000` (12 h) | `claude` only. See "Claude: the weekly limit". `0` always stops on a weekly limit. |
-| `persistentSession` | `false` | `claude` only. Keep one Claude Code session open per OMP session. See "Claude: persistent sessions". |
-| `holdLimitMs` | `3300000` (55 min) | `claude` only. How long a tool call may run while the session waits for it. Minimum `60000`. |
-| `idleTimeoutMs` | `3600000` (60 min) | `claude` only. How long an idle persistent session stays open. |
+| `persistentSession` | `true` | `claude` and `kiro` only. Keep one agent session open per OMP session; `false` runs every request one-shot. See "Claude: persistent sessions" and "Kiro: persistent sessions". |
+| `holdLimitMs` | `3300000` (55 min) | `claude` and `kiro` only. How long a tool call may run while the session waits for it. Minimum `60000`. |
+| `idleTimeoutMs` | `3600000` (60 min) | `claude` and `kiro` only. How long an idle persistent session stays open. |
 
 An entry whose `id` matches a preset inherits the preset's command, arguments and Claude-specific behavior, so
-`{ "id": "claude", "persistentSession": true }` is enough to turn persistent sessions on. The last four keys are rejected on
-any other agent.
+`{ "id": "claude", "persistentSession": false }` is enough to turn persistent sessions off. `weeklyStopThresholdMs` is rejected on
+any agent but `claude`, and the last three keys on any agent but `claude` and `kiro`.
 
 `command` and `args` are started without a shell. The ACP child inherits OMP's environment, and `env` overrides variables.
 Each agent registers under its own OMP API name, `omp-acp-agent-<id>`, which shows in OMP's session records. (Upstream used one
@@ -207,8 +207,9 @@ retry:
 
 ### Kiro as the fallback
 
-The `kiro` preset runs one-shot: every request starts `kiro-cli` and sends the whole conversation. Three things make that safe
-as a fallback:
+By default the `kiro` preset keeps one Kiro session open per OMP session (see "Kiro: persistent sessions"); with
+`persistentSession: false` every request starts `kiro-cli` and sends the whole conversation. Three things make Kiro safe as a
+fallback, on both paths:
 
 - **Only OMP's tools.** The plugin maintains a Kiro agent, `omp-acp-provider` (`~/.kiro/agents/omp-acp-provider.json`), whose
   only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. It shows up in interactive Kiro's agent
@@ -241,9 +242,10 @@ threshold is reported like any other limit. Set `weeklyStopThresholdMs: 0` to al
 
 ## Claude: persistent sessions
 
-By default every OMP request starts a fresh Claude Code process and replays the conversation into it. With
-`persistentSession: true`, the plugin instead keeps one Claude Code session open per OMP session, so Claude's prompt cache stays
-warm and each request sends only what is new.
+OMP sends a request on every step, not only on every message you type. One-shot, each request starts a fresh Claude Code process
+and replays the whole conversation into it. By default (`persistentSession: true`) the plugin instead keeps one Claude Code
+session open per OMP session, so Claude's prompt cache stays warm and each request sends only what is new. Set
+`persistentSession: false` on the `claude` entry to run one-shot.
 
 It applies to every OMP session's requests that offer tools, subagents included: an OMP subagent is a separate OMP session,
 so it gets its own Claude Code session and never touches the main one. OMP's side requests, which carry a parent session id
@@ -270,6 +272,36 @@ On the persistent path:
 
 A held call is answered in the same run, so Claude's prompt cache is reused: after the first message, most of each request is
 read from the cache instead of being sent again, which is both faster and cheaper than the one-shot path.
+
+## Kiro: persistent sessions
+
+By default the plugin keeps one Kiro session open per OMP session, as it does for Claude (`persistentSession: false` on the
+`kiro` entry turns it off): tool calls are held and answered in the same run, so each step sends only the tool's result instead of the whole
+conversation. The rules in "Claude: persistent sessions" apply (which requests use it, held calls, reseeds, idle sessions,
+stalls), with these differences:
+
+- **Opening a session.** The plugin writes the Kiro agent file if needed, starts `kiro-cli`, opens a session with OMP's tools,
+  locks it to the agent `omp-acp-provider` and confirms the lock (as on the one-shot path, a failed lock fails the request
+  before anything is sent), sets the model, then sends the conversation once. OMP's system prompt goes at the head of that
+  first message, after Kiro's own prompt, which can't be replaced.
+- **Steering versus follow-up messages.** A message you send while a tool is running (a steering message) arrives with the
+  tool's result. Kiro cancels a run when a second prompt arrives, so the plugin instead starts a new session and replays the
+  whole conversation, with the result and your message at the end, and shows: "Kiro: a message sent while a tool was running
+  restarted the session and replayed the whole conversation (context 42% full). To avoid the replay, send it as a follow-up
+  (Ctrl+Q), which waits until Kiro finishes." A follow-up message waits for Kiro's turn to end and continues the session
+  without a replay. (Ctrl+Q is OMP's default for `app.message.followUp`; the notice says Ctrl+Q even if you remapped it.)
+- **Hold limit.** 55 minutes (`holdLimitMs`'s default) is the longest hold tested with Kiro. Longer values aren't refused.
+- **Usage limits** are recognized on this path too, as described in "Kiro as the fallback".
+- **Large tool results are cut, for now.** Kiro trims any tool result over 30,000 characters to its beginning and end, and the
+  model doesn't see the middle. On the one-shot path the result travels in the replayed conversation and isn't trimmed. A
+  coming change starts a new session for such results instead; until then, set `persistentSession: false` if you need them
+  whole.
+- **Context** is handled as on the one-shot path for now: the plugin reports the configured window, so keep any larger
+  `contextWindow` under about 75% of the model's real window.
+
+**Rolling back.** A plugin version from before Kiro's persistent sessions runs Kiro one-shot, and Claude one-shot unless its
+entry sets `persistentSession: true`. If you set `persistentSession` on `kiro`, that version rejects the key and doesn't load at
+all, Claude included: remove the key before going back.
 
 ## Claude: OMP features that send extra requests
 

@@ -305,6 +305,96 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
+  /** Runs requests through the persistent path with a fake agent configured as `kiro`, HOME and OMP's directory in a temp dir. */
+  async function runPersistentKiro(script: Record<string, unknown>, check: (run: {
+    dir: string; send: (messages: unknown[]) => ReturnType<ReturnType<NonNullable<ProviderConfig["streamSimple"]>>["result"]>;
+    notices: [string, string][]; log: () => string;
+  }) => Promise<void>) {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
+    const recordPath = join(dir, "record.jsonl");
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, modes: ["vibe", "omp-acp-provider"], kiroCancelOnSecondPrompt: true, ...script }));
+    const state = new Map();
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "kiro", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath], persistentSession: true },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      process.env.HOME = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      const notices: [string, string][] = [];
+      const handlers = new Map<string, (event: unknown, context: unknown) => void>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: (event: string, handler: (event: unknown, context: unknown) => void) => { handlers.set(event, handler); },
+      } as unknown as ExtensionAPI);
+      handlers.get("session_start")?.({}, { hasUI: true, ui: { notify: (text: string, kind: string) => notices.push([text, kind]) } });
+      const provider = registrations.get("acp-kiro")!;
+      const model = { ...provider.models![0], id: "kiro/sonnet" } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0];
+      const tool = { name: "read", description: "Read", parameters: { type: "object", properties: {} } };
+      const send = (messages: unknown[]) => provider.streamSimple!(model,
+        { systemPrompt: ["rules"], messages, tools: [tool] } as unknown as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+        { cwd: dir, sessionId: "kiro-main", providerSessionState: state } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+      ).result();
+      const logPath = join(dir, "logs", "acp-provider", "kiro-main-kiro.log");
+      await check({ dir, send, notices, log: () => existsSync(logPath) ? readFileSync(logPath, "utf8") : "" });
+    } finally {
+      for (const host of state.values()) host.close();
+      if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+      if (previous.home === undefined) delete process.env.HOME;
+      else process.env.HOME = previous.home;
+      await Bun.sleep(50);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("Kiro, persistent: a usage-limit error on a held call's run becomes a usage limit OMP can fall back on", async () => {
+    await runPersistentKiro({ prompts: [{ actions: [
+      { call: { name: "read", arguments: {} } },
+      { error: { code: -32000, message: "You've reached your monthly usage limit. Please return next month to continue building.",
+        data: { errorType: "UsageLimitReachedError", retryErrorType: "CLIENT_ERROR" } } },
+    ] }] }, async ({ send, log }) => {
+      const { Flag, is } = await import("@oh-my-pi/pi-ai/error");
+      const history: unknown[] = [{ role: "user", content: "read", timestamp: 1 }];
+      const held = await send(history);
+      expect(held.stopReason).toBe("toolUse");
+      const call = held.content.find(part => part.type === "toolCall") as { id: string; name: string };
+      history.push(held, { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "x" }], isError: false, timestamp: 2 });
+      const reply = await send(history);
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toStartWith("Kiro usage limit reached (monthly limit).");
+      expect(reply.errorStatus).toBe(429);
+      expect(is(reply.errorId!, Flag.UsageLimit)).toBe(true);
+      expect(log()).toContain('"event":"limit-verdict","verdict":"usage-limit","agent":"kiro","period":"monthly"');
+    });
+  });
+
+  test("Kiro, persistent: input during a held call shows the reseed notice", async () => {
+    await runPersistentKiro({ prompts: [
+      { actions: [{ sessionInfo: { percent: 42 } }, { call: { name: "read", arguments: {} } }] },
+      { actions: [{ text: "replayed" }] },
+    ] }, async ({ send, notices, log }) => {
+      const history: unknown[] = [{ role: "user", content: "read", timestamp: 1 }];
+      const held = await send(history);
+      const call = held.content.find(part => part.type === "toolCall") as { id: string; name: string };
+      history.push(held, { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "x" }], isError: false, timestamp: 2 },
+        { role: "user", content: "and this", timestamp: 3 });
+      const reply = await send(history);
+      expect(reply.content).toEqual([expect.objectContaining({ type: "text", text: "replayed" })]);
+      const text = "Kiro: a message sent while a tool was running restarted the session and replayed the whole conversation "
+        + "(context 42% full). To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.";
+      expect(notices).toEqual([[text, "info"]]);
+      expect(log()).toContain('"event":"notice"');
+    });
+  });
+
+  test("the input-during-hold notice leaves out the percentage when Kiro has sent none", () => {
+    expect(__testing.inputDuringHoldNotice(undefined)).toBe("Kiro: a message sent while a tool was running restarted the session "
+      + "and replayed the whole conversation. To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.");
+  });
+
   test("auto-approves ACP permission requests for one operation only", () => {
     const options = [
       { optionId: "allow-once", name: "Allow once", kind: "allow_once" as const },
@@ -669,12 +759,12 @@ describe("ACP provider config and prompt", () => {
     }
   });
 
-  test("reads persistentSession, holdLimitMs and idleTimeoutMs for claude only", () => {
+  test("reads persistentSession, holdLimitMs and idleTimeoutMs for claude and kiro only", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const path = join(dir, "config.json");
     try {
       writeFileSync(path, JSON.stringify({ auto: { claude: true } }));
-      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: false, holdLimitMs: 3_300_000, idleTimeoutMs: 3_600_000 });
+      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: true, holdLimitMs: 3_300_000, idleTimeoutMs: 3_600_000 });
       writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 }] }));
       expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 });
       writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", holdLimitMs: 59_999 }] }));
@@ -683,12 +773,14 @@ describe("ACP provider config and prompt", () => {
       expect(() => __testing.readAgents(path)).toThrow("persistentSession must be a boolean");
       writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "custom", idleTimeoutMs: 0 }] }));
       expect(() => __testing.readAgents(path)).toThrow("idleTimeoutMs");
-      for (const key of ["persistentSession", "holdLimitMs", "idleTimeoutMs"]) {
-        writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", command: "kiro-cli", [key]: key === "persistentSession" ? true : 600_000 }] }));
-        expect(() => __testing.readAgents(path)).toThrow(`${key} is only supported for agents with persistent sessions`);
-      }
+      writeFileSync(path, JSON.stringify({ agents: [{ id: "kiro", command: "kiro-cli", persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 }] }));
+      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: true, holdLimitMs: 600_000, idleTimeoutMs: 900_000 });
       writeFileSync(path, JSON.stringify({ auto: { kiro: true } }));
-      expect(__testing.readAgents(path)[0]?.persistentSession).toBeUndefined();
+      expect(__testing.readAgents(path)[0]).toMatchObject({ persistentSession: true, holdLimitMs: 3_300_000, idleTimeoutMs: 3_600_000 });
+      for (const key of ["persistentSession", "holdLimitMs", "idleTimeoutMs"]) {
+        writeFileSync(path, JSON.stringify({ agents: [{ id: "codex", command: "codex-acp", [key]: key === "persistentSession" ? true : 600_000 }] }));
+        expect(() => __testing.readAgents(path)).toThrow(`${key} is only supported for agents with persistent sessions (claude, kiro)`);
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -7,6 +7,9 @@ upstream's.
 
 ### Changed
 
+- `claude`, `kiro`: `persistentSession` defaults to `true`, so the session stays open across OMP's requests unless an entry sets
+  `false`. Until Kiro's large-result handling lands, Kiro tool results over 30,000 characters are cut on this path.
+
 - `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
   rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
 - `kiro`: each session runs in the Kiro agent `omp-acp-provider`, which the plugin writes to `~/.kiro/agents/` and whose only
@@ -16,6 +19,13 @@ upstream's.
 
 ### Added
 
+- `kiro`: persistent sessions, on by default (`persistentSession: false` turns them off). One Kiro session
+  per OMP session, with tool calls held and answered in the same run; the session is locked to the agent `omp-acp-provider`
+  before anything is sent, and OMP's system prompt goes at the head of the first message. A message sent while a tool runs
+  restarts the session with the conversation replayed, and OMP shows a notice suggesting a follow-up message instead.
+  `persistentSession`, `holdLimitMs` and `idleTimeoutMs` are now accepted on `kiro`; an older plugin refuses to load with them.
+- The persistent path logs the agent's name and version from ACP `initialize` (`agent-version`) when the agent sends them;
+  kiro-cli 3.10.2 doesn't.
 - `kiro`: Kiro's usage-limit and overage-limit errors are reported as usage limits, so OMP's fallback switches model.
 
 ### Fixed

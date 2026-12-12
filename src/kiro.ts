@@ -2,7 +2,10 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { classifyMessage } from "@oh-my-pi/pi-ai/error";
-import { BRIDGE_SERVER_NAME } from "./agent-process";
+import * as acp from "@agentclientprotocol/sdk";
+import type { AgentProfile } from "./agent-profile";
+import { BRIDGE_SERVER_NAME, KIRO_BRIDGE_TITLE_PREFIX } from "./agent-process";
+import { replayBlocks } from "./prompt-render";
 
 /**
  * Kiro-specific parts of the one-shot path: the locked-down Kiro agent the plugin maintains, and
@@ -160,3 +163,54 @@ export function applyKiroLimit(message: ErrorFields, verdict: KiroLimitVerdict):
   classifyMessage(message as Parameters<typeof classifyMessage>[0]);
   return displayText;
 }
+
+/** The line OMP's system prompt follows at the head of a persistent Kiro session's seed (tested in check K1). */
+export const KIRO_SEED_FRAMING = "Instructions from the application you are running inside (OMP, a coding-agent host):";
+
+/** Kiro's context use in a `session_info_update`, a percent (0 to 100), or undefined when the update carries none. */
+export function kiroContextPercent(update: unknown): number | undefined {
+  const meta = (update as { _meta?: { kiro?: { contextUsage?: { usagePercentage?: unknown }; usagePercentage?: unknown } } })._meta?.kiro;
+  const value = meta?.contextUsage?.usagePercentage ?? meta?.usagePercentage;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kiro?: { serverName?: unknown } } };
+
+/**
+ * Kiro (`kiro-cli acp --agent-engine=v3`) on the persistent path: the hold bridge in ACP `mcpServers`, the session
+ * locked to the agent `omp-acp-provider`, OMP's system prompt at the head of the seed, and a reseed for input
+ * during a held call, because a second `session/prompt` cancels Kiro's run (decision D1).
+ */
+export const kiroProfile: AgentProfile = {
+  prepare: log => {
+    try {
+      if (ensureKiroAgentFile().written) log.write("kiro-agent-file", { written: true });
+    } catch (error) {
+      // The mode lock fails the request if the agent is missing.
+      log.write("kiro-agent-file-failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  },
+  sessionParams: ({ bridge }) => ({ mcpServers: [bridge.mcpServerForAcp()] }),
+  afterSessionCreated: ({ connection, sessionId, newSession, log }) => lockKiroMode(
+    newSession.configOptions,
+    (configId, value) => connection.request(acp.methods.agent.session.setConfigOption, { sessionId, configId, value }),
+    (event, data) => log.write(event, data),
+  ),
+  seedBlocks: (systemPrompt, messages) => [
+    { type: "text", text: `${KIRO_SEED_FRAMING}\n\n${systemPrompt}` },
+    ...replayBlocks(messages as Parameters<typeof replayBlocks>[0]),
+  ],
+  toolName: update => (update as KiroToolUpdate).title || null,
+  isBridgeCall: update => {
+    const { title, rawInput, _meta } = update as KiroToolUpdate;
+    if ((title ?? "").startsWith(KIRO_BRIDGE_TITLE_PREFIX) || _meta?.kiro?.serverName === BRIDGE_SERVER_NAME) return true;
+    // Kiro defers MCP tools: before the real call it loads the tool, with rawInput.id "tool::<server>::<tool>" (check K9).
+    const id = (rawInput as { id?: unknown } | undefined)?.id;
+    return typeof id === "string" && id.startsWith(`tool::${BRIDGE_SERVER_NAME}::`);
+  },
+  inputDuringHold: "reseed",
+  onSessionInfo: (update, state) => {
+    const percent = kiroContextPercent(update);
+    return percent === undefined ? state : { ...state, percent };
+  },
+};

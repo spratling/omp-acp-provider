@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, kiroModeOption, lockKiroMode, ModeLockError } from "../src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, kiroContextPercent, kiroModeOption, kiroProfile, lockKiroMode, ModeLockError } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -124,5 +124,32 @@ describe("Kiro usage limits", () => {
     expect(message.errorStatus).toBe(429);
     expect(is(message.errorId as number, Flag.UsageLimit)).toBe(true);
     expect(applyKiroLimit({}, { kind: "other" })).toBeUndefined();
+  });
+});
+
+describe("Kiro's persistent-session profile", () => {
+  const call = (fields: Record<string, unknown>) => ({ toolCallId: "t", title: "", ...fields }) as never;
+
+  test("recognizes bridged calls by title, server name or the deferred tool's load id", () => {
+    expect(kiroProfile.isBridgeCall(call({ title: "@omp-native-tools/read" }))).toBe(true);
+    expect(kiroProfile.isBridgeCall(call({ title: "Reading", _meta: { kiro: { serverName: "omp-native-tools" } } }))).toBe(true);
+    expect(kiroProfile.isBridgeCall(call({ title: "Tool Load", rawInput: { id: "tool::omp-native-tools::tool_77" } }))).toBe(true);
+    expect(kiroProfile.isBridgeCall(call({ title: "shell" }))).toBe(false);
+    expect(kiroProfile.isBridgeCall(call({ title: "Tool Load", rawInput: { id: "tool::other-server::x" } }))).toBe(false);
+    expect(kiroProfile.isBridgeCall(call({ title: "@other/read", _meta: { kiro: { serverName: "other" } } }))).toBe(false);
+  });
+
+  test("reads the context percentage from either place Kiro puts it", () => {
+    expect(kiroContextPercent({ _meta: { kiro: { contextUsage: { usagePercentage: 12.5 } } } })).toBe(12.5);
+    expect(kiroContextPercent({ _meta: { kiro: { usagePercentage: 7 } } })).toBe(7);
+    expect(kiroContextPercent({ _meta: {} })).toBeUndefined();
+    expect(kiroContextPercent({ _meta: { kiro: { usagePercentage: "high" } } })).toBeUndefined();
+    expect(kiroProfile.onSessionInfo!({ _meta: {} }, { percent: 3, compacted: false })).toEqual({ percent: 3, compacted: false });
+  });
+
+  test("puts OMP's system prompt, framed, at the head of the seed and reseeds on input during a hold", () => {
+    const [first] = kiroProfile.seedBlocks("RULES", [{ role: "user", content: "hi", timestamp: 1 }]);
+    expect(first).toEqual({ type: "text", text: "Instructions from the application you are running inside (OMP, a coding-agent host):\n\nRULES" });
+    expect(kiroProfile.inputDuringHold).toBe("reseed");
   });
 });

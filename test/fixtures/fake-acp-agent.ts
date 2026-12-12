@@ -18,7 +18,12 @@ type Action =
   | { calls: ToolCallSpec[]; echo?: boolean }
   | { startCall: ToolCallSpec }
   | { awaitCalls: true; echo?: boolean }
-  | { toolNotice: { title: string; toolName?: string } }
+  /** A `tool_call` notice, in Claude Code's form (`_meta.claudeCode.toolName`) or, with `kiro`, in Kiro's. */
+  | { toolNotice: { title: string; toolName?: string; kiro?: { serverName?: string; rawInputId?: string } } }
+  /** Kiro's `session_info_update` with a context percentage. */
+  | { sessionInfo: { percent: number } }
+  /** Starts a tool call, then closes its connection before the result arrives. */
+  | { dropCall: ToolCallSpec }
   | { permission: { title: string } }
   | { sleep: number }
   | { wait: true }
@@ -40,6 +45,8 @@ type Script = {
    * `none`: the response carries no config options.
    */
   modeReadback?: "kiro" | "stay" | "none";
+  /** As Kiro does: a second `session/prompt` while one runs cancels the running one, then runs. */
+  kiroCancelOnSecondPrompt?: boolean;
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
@@ -125,7 +132,23 @@ async function runPrompt(id: unknown, sessionId: string): Promise<void> {
       if ("text" in action) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: action.text } });
       else if ("thought" in action) update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: action.thought } });
       else if ("usageUpdate" in action) update(sessionId, { sessionUpdate: "usage_update", used: action.usageUpdate.used, size: action.usageUpdate.size ?? 200000 });
-      else if ("toolNotice" in action) {
+      else if ("sessionInfo" in action) {
+        update(sessionId, { sessionUpdate: "session_info_update", _meta: { kiro: {
+          contextUsage: { usagePercentage: action.sessionInfo.percent }, usagePercentage: action.sessionInfo.percent, summarizationThreshold: 80,
+        } } });
+      } else if ("toolNotice" in action && action.toolNotice.kiro) {
+        const { serverName, rawInputId } = action.toolNotice.kiro;
+        update(sessionId, {
+          sessionUpdate: "tool_call", toolCallId: `notice-${nextId++}`, title: action.toolNotice.title, status: "pending",
+          ...(rawInputId ? { rawInput: { id: rawInputId } } : {}),
+          ...(serverName ? { _meta: { kiro: { serverName } } } : {}),
+        });
+      } else if ("dropCall" in action) {
+        const controller = new AbortController();
+        callTool(action.dropCall, controller.signal).catch(() => record({ event: "callDropped", name: action.dropCall.name }));
+        await Bun.sleep(150);
+        controller.abort();
+      } else if ("toolNotice" in action) {
         update(sessionId, {
           sessionUpdate: "tool_call", toolCallId: `notice-${nextId++}`, title: action.toolNotice.title, status: "pending",
           _meta: { claudeCode: { toolName: action.toolNotice.toolName ?? action.toolNotice.title } },
@@ -222,6 +245,13 @@ createInterface({ input: process.stdin }).on("line", line => {
     case "session/prompt": {
       const sessionId = String(params.sessionId);
       if (active) {
+        if (script.kiroCancelOnSecondPrompt) {
+          record({ event: "cancelledBySecondPrompt" });
+          active.cancelled = true;
+          active.controller.abort();
+          queuedPrompts.push({ id: message.id, sessionId });
+          return;
+        }
         if (script.refuseConcurrentPrompt) {
           send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Internal error: a prompt is already running" } });
           return;
