@@ -116,6 +116,10 @@ export class SessionHost implements ProviderSessionState {
   /** Whether the model has produced output in this ACP session; before that, Kiro sizes its context for a default model. */
   #sawModelOutput = false;
   #learnedWindow: number | undefined;
+  /** The ACP session's running credit total, and how much of it earlier steps reported. */
+  #credits = { total: 0, reported: 0 };
+  /** Credits a replaced session used that no step reported yet. */
+  #unreportedCredits = 0;
   #closed = false;
   #generation = 0;
   #process?: AgentProcess;
@@ -311,6 +315,8 @@ export class SessionHost implements ProviderSessionState {
     this.#contextPercent = { compacted: false };
     this.#sawModelOutput = false;
     this.#learnedWindow = undefined;
+    this.#unreportedCredits += this.#credits.total - this.#credits.reported;
+    this.#credits = { total: 0, reported: 0 };
     this.#options.onReseed?.(reason, contextPercent);
     await this.#teardown(`Reseeded: ${reason}`);
     const generation = this.#generation;
@@ -504,6 +510,8 @@ export class SessionHost implements ProviderSessionState {
             this.#options.log.write("kiro-compacted", { from: previous.percent ?? null, to: this.#contextPercent.percent ?? null });
           }
         }
+        const credits = this.#profile.sessionCredits?.(update);
+        if (credits !== undefined && credits >= this.#credits.total) this.#credits.total = credits;
         const learned = this.#sawModelOutput ? this.#profile.learnWindow?.(update) : undefined;
         if (learned !== undefined) this.#learnedWindow = learned;
         return;
@@ -531,6 +539,12 @@ export class SessionHost implements ProviderSessionState {
       const { percent, compacted } = this.#contextPercent;
       if (compacted) usage.contextTokens = window;
       else if (percent !== undefined) usage.contextTokens = scaledContextTokens(window, percent);
+    }
+    const credits = this.#unreportedCredits + this.#credits.total - this.#credits.reported;
+    if (credits > 0) {
+      usage.credits = { cost: credits };
+      this.#credits.reported = this.#credits.total;
+      this.#unreportedCredits = 0;
     }
     if (this.#learnedWindow !== undefined && typeof window === "number") {
       this.#options.onLearnedWindow?.(this.#observedModelId, this.#learnedWindow, window);

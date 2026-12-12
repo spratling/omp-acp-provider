@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError } from "../src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -192,5 +192,16 @@ describe("Kiro's context", () => {
 
   test("results over Kiro's limit less the margin reseed", () => {
     expect(kiroProfile.maxToolResultChars).toBe(29_000);
+  });
+});
+
+describe("Kiro's credits", () => {
+  test("reads the running total from session_usage only", () => {
+    const usage = (credits: unknown, kind = "session_usage") => ({ _meta: { kiro: { kind, credits } } });
+    expect(kiroSessionCredits(usage([{ usage: 0.036, unit: "credit" }]))).toBe(0.036);
+    expect(kiroSessionCredits(usage([{ usage: 0.5, unit: "credit" }, { usage: 0.25, unit: "credit" }]))).toBe(0.75);
+    expect(kiroSessionCredits(usage([{ usage: 3, unit: "minute" }]))).toBeUndefined();
+    expect(kiroSessionCredits(usage([{ usage: 0.1, unit: "credit" }], "turn_completion"))).toBeUndefined();
+    expect(kiroSessionCredits({ _meta: {} })).toBeUndefined();
   });
 });

@@ -23,6 +23,8 @@ type Action =
   /** Kiro's `session_info_update` with a context percentage. */
   /** With `tokens`, a breakdown in two categories whose own percentages add up to `percent`, unless `stale`. */
   | { sessionInfo: { percent: number; tokens?: number; stale?: boolean } }
+  /** Kiro's running credit total for the session (`session_info_update`, kind `session_usage`). */
+  | { sessionCredits: number }
   /** Starts a tool call, then closes its connection before the result arrives. */
   | { dropCall: ToolCallSpec }
   | { permission: { title: string } }
@@ -153,6 +155,10 @@ async function runPrompt(id: unknown, sessionId: string): Promise<void> {
           ...(rawInputId ? { rawInput: { id: rawInputId } } : {}),
           ...(serverName ? { _meta: { kiro: { serverName } } } : {}),
         });
+      } else if ("sessionCredits" in action) {
+        update(sessionId, { sessionUpdate: "session_info_update", _meta: { kiro: {
+          kind: "session_usage", credits: [{ usage: action.sessionCredits, unit: "credit", unitPlural: "credits" }],
+        } } });
       } else if ("dropCall" in action) {
         const controller = new AbortController();
         callTool(action.dropCall, controller.signal).catch(() => record({ event: "callDropped", name: action.dropCall.name }));
