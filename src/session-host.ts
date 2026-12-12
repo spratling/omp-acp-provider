@@ -66,11 +66,6 @@ export type SessionHostOptions = {
   onClosed?: (host: SessionHost) => void;
   /** What differs between agents; defaults to `profileFor(agent)`. */
   profile?: AgentProfile;
-  /**
-   * Called after a step with the model's window learned from the agent's updates (Kiro), and the window OMP uses
-   * for the model this session.
-   */
-  onLearnedWindow?: (modelId: string, window: number, sessionWindow: number) => void;
   /** Called on every reseed, with the agent's last context percentage in the session being replaced, if any. */
   onReseed?: (reason: ReseedReason, contextPercent: number | undefined) => void;
 };
@@ -113,9 +108,6 @@ export class SessionHost implements ProviderSessionState {
   #options: SessionHostOptions;
   #profile: AgentProfile;
   #contextPercent: ContextPercentState = { compacted: false };
-  /** Whether the model has produced output in this ACP session; before that, Kiro sizes its context for a default model. */
-  #sawModelOutput = false;
-  #learnedWindow: number | undefined;
   /** The ACP session's running credit total, and how much of it earlier steps reported. */
   #credits = { total: 0, reported: 0 };
   /** Credits a replaced session used that no step reported yet. */
@@ -313,8 +305,6 @@ export class SessionHost implements ProviderSessionState {
     this.#options.log.write("plan", { kind: "reseed", reason });
     const contextPercent = this.#contextPercent.percent;
     this.#contextPercent = { compacted: false };
-    this.#sawModelOutput = false;
-    this.#learnedWindow = undefined;
     this.#unreportedCredits += this.#credits.total - this.#credits.reported;
     this.#credits = { total: 0, reported: 0 };
     this.#options.onReseed?.(reason, contextPercent);
@@ -387,7 +377,6 @@ export class SessionHost implements ProviderSessionState {
       sessionId: this.#session.sessionId, configId: this.#modelConfigId, value: selected,
     });
     this.#model = selected;
-    this.#sawModelOutput = false;
     this.#options.log.write("model-set", { model: selected });
   }
 
@@ -486,16 +475,13 @@ export class SessionHost implements ProviderSessionState {
     this.#armWatchdog();
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
-        this.#sawModelOutput = true;
         if (update.content?.type === "text") this.#emit("text", update.content.text);
         return;
       case "agent_thought_chunk":
-        this.#sawModelOutput = true;
         if (update.content?.type === "text") this.#emit("thinking", update.content.text);
         return;
       case "tool_call":
       case "tool_call_update": {
-        this.#sawModelOutput = true;
         if (this.#profile.isBridgeCall(update)) return;
         if (update.sessionUpdate === "tool_call") {
           this.#options.log.write("builtin-tool-seen", { title: update.title ?? null, toolName: this.#profile.toolName(update) });
@@ -512,8 +498,6 @@ export class SessionHost implements ProviderSessionState {
         }
         const credits = this.#profile.sessionCredits?.(update);
         if (credits !== undefined && credits >= this.#credits.total) this.#credits.total = credits;
-        const learned = this.#sawModelOutput ? this.#profile.learnWindow?.(update) : undefined;
-        if (learned !== undefined) this.#learnedWindow = learned;
         return;
       }
       case "usage_update": {
@@ -530,7 +514,7 @@ export class SessionHost implements ProviderSessionState {
   /**
    * Sets `contextTokens` for the step. With a profile that reads a context percentage (Kiro): the full window after a
    * Kiro compaction, so OMP compacts at once; otherwise the percentage scaled to the window; nothing before the first
-   * percentage. Otherwise the last `usage_update`. Then passes on a window learned during the step.
+   * percentage. Otherwise the last `usage_update`.
    */
   #reportContext(usage: Usage, model: StepModel): void {
     const window = model.contextWindow;
@@ -545,10 +529,6 @@ export class SessionHost implements ProviderSessionState {
       usage.credits = { cost: credits };
       this.#credits.reported = this.#credits.total;
       this.#unreportedCredits = 0;
-    }
-    if (this.#learnedWindow !== undefined && typeof window === "number") {
-      this.#options.onLearnedWindow?.(this.#observedModelId, this.#learnedWindow, window);
-      this.#learnedWindow = undefined;
     }
   }
 

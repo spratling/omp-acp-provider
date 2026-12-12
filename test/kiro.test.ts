@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
 import { kiroHomeDirectory } from "../src/config";
 import { agentEnvironment } from "../src/agent-process";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError, removeLegacyKiroAgentFile, resetLegacyCheck } from "../src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, lockKiroMode, ModeLockError, removeLegacyKiroAgentFile, resetLegacyCheck } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -169,27 +169,6 @@ describe("Kiro's context", () => {
     const state = kiroProfile.onSessionInfo!(info(20), { percent: 78, compacted: false });
     expect(state).toEqual({ percent: 20, compacted: true });
     expect(kiroProfile.onSessionInfo!(info(30), state)).toEqual({ percent: 30, compacted: true });
-  });
-
-  test("the learned window is the breakdown's total over the percentage, at 75%, rounded down to 1,000", () => {
-    expect(learnedKiroWindow(info(2, { tools: { tokens: 5_000, percent: 0.5 }, yourPrompts: { tokens: 15_000, percent: 1.5 } }))).toBe(750_000);
-    expect(learnedKiroWindow(info(0.9, { a: { tokens: 9_000, percent: 0.9 } }))).toBe(750_000);
-    expect(learnedKiroWindow(info(0, { a: { tokens: 9_000, percent: 0 } }))).toBeUndefined();
-    expect(learnedKiroWindow(info(2))).toBeUndefined();
-    expect(learnedKiroWindow(info(undefined, { a: { tokens: 9_000, percent: 0.9 } }))).toBeUndefined();
-    expect(learnedKiroWindow(info(2, { a: { tokens: "x", percent: 2 } }))).toBeUndefined();
-  });
-
-  test("a breakdown with uncounted tokens, or parts that don't add up to the percentage, is not used", () => {
-    // Seen live after a replay: the prompts' share is reported, their tokens aren't.
-    const uncounted = { contextFiles: { tokens: 0, percent: 0 }, tools: { tokens: 5_335, percent: 0.5 }, yourPrompts: { tokens: 0, percent: 1.5 } };
-    expect(learnedKiroWindow(info(1.9815, uncounted))).toBeUndefined();
-    const short = { tools: { tokens: 5_335, percent: 0.5 } };
-    expect(learnedKiroWindow(info(1.9815, short))).toBeUndefined();
-    const first = { contextFiles: { tokens: 0, percent: 0 }, tools: { tokens: 5_335, percent: 0.5 }, yourPrompts: { tokens: 0, percent: 0 } };
-    expect(learnedKiroWindow(info(0.5022, first))).toBe(796_000);
-    const fresh = { tools: { tokens: 5_232, percent: 0.5 }, yourPrompts: { tokens: 8_978, percent: 1.3 } };
-    expect(learnedKiroWindow(info(1.8091, fresh))).toBe(589_000);
   });
 
   test("results over Kiro's limit less the margin reseed", () => {

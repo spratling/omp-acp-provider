@@ -233,13 +233,12 @@ fallback, on both paths:
   limit allows" throttle is left to OMP's retry.
 - **Context size.** Kiro summarizes a session on its own at 80% of the model's context, so the window the plugin reports to OMP
   for each Kiro model is 75% of the model's real window. Kiro doesn't tell clients a model's window, so the plugin keeps a
-  list: it ships with values measured for Kiro's models (kiro-cli 3.10.2), and after a Kiro turn whose context figures are
-  complete it estimates the model's window from them and stores it in `~/.omp/agent/acp-provider/kiro-context-learned.json` when the model is new or
-  its value changed by more than 10%. A model in neither starts at 128k; `auto` always does, since it picks models per task.
-  OMP reads a provider's models only at startup, so a learned value takes effect at the next start; when it differs from the
-  one in use, OMP shows a notice once per model per session, for example "Kiro claude-sonnet-5.5: context capped at 128k this
-  session, the model supports about 1M. Restart OMP to use up to 750k." A `contextWindow` in `modelOverrides` always wins and
-  turns the notice off for that model; keep it under about 75% of the model's real window.
+  list of values measured for Kiro's models (kiro-cli 3.10.2). A model not on it starts at 128k; `auto` always does, since it
+  picks models per task. A `contextWindow` in `modelOverrides` always wins; keep it under about 75% of the model's real window.
+  The window only sets the scale: the context figure the plugin reports is Kiro's own percentage applied to it, so OMP compacts
+  at the same point whatever the window. It matters most when OMP falls back to Kiro with a long conversation, which OMP
+  compacts first if it exceeds the window. The plugin doesn't estimate windows from Kiro's context breakdown: its token counts
+  are Kiro's estimates, which differ from the model's real count by an amount that varies with the content.
 
 Kiro bills in credits and reports no token counts, so OMP shows Kiro turns as 0 tokens and $0, with the credits in OMP's
 credit figure. Kiro reports a session's running credit total when a run ends, so on the persistent path a run's credits land on
