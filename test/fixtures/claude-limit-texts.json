@@ -1,7 +1,25 @@
 {
-  "note": "No entry is a live capture yet. 2.1.83 entries follow the grammar read in its bundled cli.js; 2.1.345 entries are built from fragments in the native binary. Replace them with real captures from the session log (event limit-verdict) when a limit is hit. Expected times assume now = 2026-12-11T20:00:00Z and the system time zone UTC.",
+  "note": "Entries marked \"live capture\" were seen in a real session; the rest are not captured. 2.1.83 entries follow the grammar read in its bundled cli.js; 2.1.345 entries are built from fragments in the native binary. Replace them with real captures from the session log (event limit-verdict) when a limit is hit. Expected times assume now = 2026-12-11T20:00:00Z and the system time zone UTC.",
   "now": "2026-12-11T20:00:00Z",
   "matches": [
+    {
+      "text": "Internal error: You've hit your 5-hour limit · resets 7:30pm (America/New_York) · out of usage credits",
+      "capturedFrom": "live capture 2026-12-11, acp-claude session log (native claude-code 2.1.346 installed)",
+      "shape": "message",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T00:30:00Z" }
+    },
+    {
+      "text": "You've hit your 5-hour limit · resets 7:30pm (America/New_York) · out of usage credits",
+      "capturedFrom": "live capture 2026-12-11, acp-claude session log (native claude-code 2.1.346 installed), in the error's details",
+      "shape": "details",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T00:30:00Z" }
+    },
+    {
+      "text": "You've hit your 5-hour limit · resets 7:30pm (America/New_York) · out of usage credits",
+      "capturedFrom": "live capture 2026-12-11, acp-claude session log (native claude-code 2.1.346 installed), as a reply",
+      "shape": "reply",
+      "expect": { "limitKind": "five-hour", "resetAt": "2026-12-12T00:30:00Z" }
+    },
     {
       "text": "Internal error: You've hit your session limit · resets 11pm (America/Los_Angeles)",
       "capturedFrom": "claude-code 2.1.83 (cli.js grammar, not captured)",

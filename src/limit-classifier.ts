@@ -78,24 +78,25 @@ type LimitPattern = {
 function kindFromLimitName(groups: Record<string, string | undefined>): LimitKind {
   if (groups.family) return "model";
   const name = groups.name?.toLowerCase();
-  if (name === "session limit") return "five-hour";
+  if (name === "session limit" || name === "5-hour limit") return "five-hour";
   if (name === "weekly limit") return "weekly";
   return "unknown";
 }
 
-const LIMIT_NAME = String.raw`(?<name>session limit|weekly limit|usage limit|monthly spend limit|limit|(?<family>${MODEL_FAMILIES}) limit(?: for this week)?)`;
+const LIMIT_NAME = String.raw`(?<name>session limit|5-hour limit|weekly limit|usage limit|monthly spend limit|limit|(?<family>${MODEL_FAMILIES}) limit(?: for this week)?)`;
 
 /**
  * One entry per known limit text. Claude Code 2.1.83's texts come from its bundled `cli.js`:
  * `You've hit your <limit> · resets <time>`. The native 2.1.345 builds its texts differently; its
  * binary contains "You've hit your session limit", ". It resets ", "You've reached your Fable limit
  * for this week" and "Usage limit reached". The 2.1.345 forms are written from these fragments and
- * are not yet confirmed by a captured limit.
+ * are not yet confirmed by a captured limit. Captured live on 2026-12-11 (native 2.1.346 installed):
+ * `You've hit your 5-hour limit · resets 7:30pm (America/New_York) · out of usage credits`.
  */
 const LIMIT_PATTERNS: LimitPattern[] = [
   {
-    source: "claude-code 2.1.83 (cli.js); claude-code 2.1.345 (binary strings, not yet captured)",
-    pattern: String.raw`You${APOSTROPHE}ve (?:hit|reached) your ${LIMIT_NAME}(?:(?: ·|\.)? (?:It )?resets (?<time>${TIME}))?`,
+    source: "claude-code 2.1.83 (cli.js); claude-code 2.1.345 (binary strings); live capture 2026-12-11 (5-hour limit)",
+    pattern: String.raw`You${APOSTROPHE}ve (?:hit|reached) your ${LIMIT_NAME}(?:(?: ·|\.)? (?:It )?resets (?<time>${TIME}))?(?: · out of (?:usage credits|extra usage))?`,
     kind: kindFromLimitName,
   },
   {

@@ -16,6 +16,13 @@ upstream's.
 
 - `kiro`: Kiro's usage-limit and overage-limit errors are reported as usage limits, so OMP's fallback switches model.
 
+### Fixed
+
+- `claude`: Claude Code's current limit text, "You've hit your 5-hour limit · resets 7:30pm (America/New_York) · out of
+  usage credits", is recognized as a 5-hour limit with its reset time. It was logged as `verdict: "other"`, so OMP got no
+  reset time, kept its cooldown short, and with `fallbackRevertPolicy: cooldown-expiry` tried Claude again on almost every
+  request during a fallback.
+
 ## 0.2.0 - 2026-12-11
 
 Claude Code through `claude-agent-acp`: usage reporting, usage-limit fallback and persistent sessions. Needs OMP 19.5.
