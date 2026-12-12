@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import * as acp from "@agentclientprotocol/sdk";
 import type { Message, Model as OmpModel, ProviderSessionState, Tool as OmpTool, Usage } from "@oh-my-pi/pi-ai";
 import {
-  AgentRunError, BRIDGE_TOOL_TITLE_PREFIX, allowBridgePermission, startAgent, type AgentProcess,
+  AgentRunError, allowBridgePermission, startAgent, type AgentProcess,
 } from "./agent-process";
+import { profileFor, type AgentProfile } from "./agent-profile";
 import type { AssistantWriter } from "./assistant-writer";
 import type { AgentConfig } from "./config";
 import { classifyFinalText, LimitReplyError } from "./limit-classifier";
 import {
   clear, planRequest, recordReseed, recordStep, systemKeyOf, toolsKeyOf, type HostLedger, type HostState, type ReseedReason,
 } from "./ledger";
-import { composeOmpSystemPrompt, inputPromptBlocks, replayBlocks, type PromptBlock } from "./prompt-render";
+import { composeOmpSystemPrompt, inputPromptBlocks, type PromptBlock } from "./prompt-render";
 import type { SessionLog } from "./session-log";
 import { createHoldToolBridge, mcpToolContent, type HeldCall, type HoldToolBridge } from "./tool-bridge";
 import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./usage-mapper";
@@ -52,6 +53,8 @@ export type SessionHostOptions = {
   onContextWindow?: (modelId: string, size: number) => void;
   /** Called once when the host closes, to remove it from its store. */
   onClosed?: (host: SessionHost) => void;
+  /** What differs between agents; defaults to `profileFor(agent)`. */
+  profile?: AgentProfile;
 };
 
 type Outcome =
@@ -75,8 +78,9 @@ function selectedModelOf(agent: AgentConfig, modelId: string): string | undefine
 }
 
 /**
- * One persistent Claude ACP session for one OMP session and agent: its agent process, ACP session,
- * hold-mode tool bridge and ledger. See "Stage 3: Persistent sessions" in the design.
+ * One persistent ACP session for one OMP session and agent: its agent process, ACP session,
+ * hold-mode tool bridge and ledger. What differs between agents is in its `AgentProfile`.
+ * See "Stage 3: Persistent sessions" in the design.
  */
 export class SessionHost implements ProviderSessionState {
   readonly sessionId: string;
@@ -89,6 +93,7 @@ export class SessionHost implements ProviderSessionState {
   lastUsed = 0;
 
   #options: SessionHostOptions;
+  #profile: AgentProfile;
   #closed = false;
   #generation = 0;
   #process?: AgentProcess;
@@ -113,6 +118,7 @@ export class SessionHost implements ProviderSessionState {
 
   constructor(options: SessionHostOptions) {
     this.#options = options;
+    this.#profile = options.profile ?? profileFor(options.agent);
     this.sessionId = options.sessionId;
     this.agentId = options.agent.id;
     this.#observedModelId = options.agent.id;
@@ -235,7 +241,7 @@ export class SessionHost implements ProviderSessionState {
       await this.#reseed("run-failed", model, context, messages, selected);
       return;
     }
-    if (plan.toolResult && plan.input.length > 0 && this.#queue.length > 0) {
+    if (plan.toolResult && plan.input.length > 0 && (this.#queue.length > 0 || this.#profile.inputDuringHold === "reseed")) {
       await this.#reseed("input-during-hold", model, context, messages, selected);
       return;
     }
@@ -302,33 +308,11 @@ export class SessionHost implements ProviderSessionState {
     this.#process = agentProcess;
     this.#options.log.write("process-start", { pid: agentProcess.pid ?? null });
     void agentProcess.exited.then(exit => this.#onExit(generation, exit));
-    const holdLimitMs = this.#options.holdLimitMs;
     const builder = agentProcess.connection.agent.buildSession({
       cwd: this.#options.cwd,
-      mcpServers: [],
-      _meta: {
-        systemPrompt,
-        claudeCode: { options: {
-          tools: [],
-          settingSources: [],
-          // Only the bridge: no MCP servers from ~/.claude.json or a project, and no claude.ai
-          // connectors, which settingSources doesn't cover (found in check 0.4).
-          strictMcpConfig: true,
-          mcpServers: { "omp-native-tools": this.#bridge.mcpServerForHold() },
-          env: {
-            MCP_TOOL_TIMEOUT: String(holdLimitMs + 60_000),
-            MAX_MCP_OUTPUT_TOKENS: String(model.contextWindow),
-            DISABLE_COMPACT: "1",
-            ENABLE_CLAUDEAI_MCP_SERVERS: "false",
-            // OMP's context only: no Claude Code memory, CLAUDE.md files or bundled skills (check 0.4).
-            CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-            CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
-            CLAUDE_CODE_DISABLE_ORG_MEMORY: "1",
-            CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1",
-          },
-          settings: { autoContinueAtUsageLimit: false, disableClaudeAiConnectors: true, autoMemoryEnabled: false },
-        } },
-      },
+      ...this.#profile.sessionParams({
+        bridge: this.#bridge, systemPrompt, contextWindow: model.contextWindow, holdLimitMs: this.#options.holdLimitMs,
+      }),
     });
     const session = await builder.start();
     if (generation !== this.#generation) {
@@ -337,6 +321,11 @@ export class SessionHost implements ProviderSessionState {
     }
     this.#session = session;
     this.#options.log.write("session-created", { acpSessionId: session.sessionId });
+    await this.#profile.afterSessionCreated({
+      connection: agentProcess.connection.agent, sessionId: session.sessionId,
+      newSession: session.newSessionResponse, log: this.#options.log,
+    });
+    if (generation !== this.#generation) throw new Error(CLOSED_ERROR);
     const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
     this.#modelConfigId = modelOption?.id;
     this.#model = undefined;
@@ -344,7 +333,7 @@ export class SessionHost implements ProviderSessionState {
     recordReseed(this.ledger, systemKeyOf(systemPrompt), toolsKeyOf(tools));
     void this.#readUpdates(generation, session);
     if (selected !== undefined) await this.#setModel(selected);
-    this.#sendPrompt(replayBlocks(messages));
+    this.#sendPrompt(this.#profile.seedBlocks(systemPrompt, messages));
   }
 
   async #setModel(selected: string | undefined): Promise<void> {
@@ -458,11 +447,9 @@ export class SessionHost implements ProviderSessionState {
         return;
       case "tool_call":
       case "tool_call_update": {
-        const meta = (update as { _meta?: { claudeCode?: { toolName?: unknown } } })._meta;
-        const toolName = typeof meta?.claudeCode?.toolName === "string" ? meta.claudeCode.toolName : "";
-        if (toolName.startsWith(BRIDGE_TOOL_TITLE_PREFIX)) return;
+        if (this.#profile.isBridgeCall(update)) return;
         if (update.sessionUpdate === "tool_call") {
-          this.#options.log.write("builtin-tool-seen", { title: update.title ?? null, toolName: toolName || null });
+          this.#options.log.write("builtin-tool-seen", { title: update.title ?? null, toolName: this.#profile.toolName(update) });
         }
         return;
       }
@@ -516,7 +503,7 @@ export class SessionHost implements ProviderSessionState {
     this.#clearHoldTimer(call);
     this.#options.log.write("held-call-dropped", { tool: call.name });
     if (this.#current && !this.#current.settled) {
-      this.#current.resolve({ kind: "error", error: new Error("Claude Code closed a tool call before its result arrived") });
+      this.#current.resolve({ kind: "error", error: new Error(`${this.#options.agent.name} closed a tool call before its result arrived`) });
       void this.#teardown("held call dropped", "dead");
       return;
     }
