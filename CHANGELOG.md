@@ -3,7 +3,7 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
-## Unreleased
+## 0.3.0 - 2026-12-11
 
 ### Changed
 
