@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "../src/usage-mapper";
+import { applyContextUsage, mapPromptUsage, scaledContextTokens, type ContextUsageState } from "../src/usage-mapper";
 
 const model = { cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } };
 const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -82,5 +82,16 @@ describe("applyContextUsage", () => {
     const usage = zeroUsage();
     applyContextUsage(usage, undefined, {});
     expect(usage.contextTokens).toBeUndefined();
+  });
+});
+
+describe("scaledContextTokens", () => {
+  test("maps Kiro's 80% to the full window and caps above it", () => {
+    expect(scaledContextTokens(128_000, 40)).toBe(64_000);
+    expect(scaledContextTokens(128_000, 80)).toBe(128_000);
+    expect(scaledContextTokens(128_000, 95)).toBe(128_000);
+    expect(scaledContextTokens(128_000, 0)).toBe(0);
+    // OMP's default trigger for a 128k window (window less max(15%, 16,384)) is reached at 68%.
+    expect(scaledContextTokens(128_000, 68)).toBe(108_800);
   });
 });

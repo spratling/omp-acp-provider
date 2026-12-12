@@ -21,7 +21,8 @@ type Action =
   /** A `tool_call` notice, in Claude Code's form (`_meta.claudeCode.toolName`) or, with `kiro`, in Kiro's. */
   | { toolNotice: { title: string; toolName?: string; kiro?: { serverName?: string; rawInputId?: string } } }
   /** Kiro's `session_info_update` with a context percentage. */
-  | { sessionInfo: { percent: number } }
+  /** With `tokens`, a breakdown in two categories whose own percentages add up to `percent`, unless `stale`. */
+  | { sessionInfo: { percent: number; tokens?: number; stale?: boolean } }
   /** Starts a tool call, then closes its connection before the result arrives. */
   | { dropCall: ToolCallSpec }
   | { permission: { title: string } }
@@ -45,6 +46,8 @@ type Script = {
    * `none`: the response carries no config options.
    */
   modeReadback?: "kiro" | "stay" | "none";
+  /** As Kiro does: a tool result over 30,000 characters reaches the model as a head-and-tail preview. */
+  kiroTruncateResults?: boolean;
   /** As Kiro does: a second `session/prompt` while one runs cancels the running one, then runs. */
   kiroCancelOnSecondPrompt?: boolean;
 };
@@ -104,7 +107,8 @@ async function callTool(spec: ToolCallSpec, signal: AbortSignal): Promise<string
   }, signal);
   const progress = messages.filter(message => message.method === "notifications/progress").length;
   const final = messages.find(message => message.id === id) as { result?: { content?: { type: string; text?: string }[]; isError?: boolean } } | undefined;
-  const text = (final?.result?.content ?? []).map(part => part.text ?? `[${part.type}]`).join("");
+  const full = (final?.result?.content ?? []).map(part => part.text ?? `[${part.type}]`).join("");
+  const text = script.kiroTruncateResults && full.length > 30_000 ? `${full.slice(0, 100)}\n[truncated]\n${full.slice(-100)}` : full;
   record({ event: "toolResult", name: spec.name, text, isError: final?.result?.isError === true, progress });
   return text;
 }
@@ -133,8 +137,14 @@ async function runPrompt(id: unknown, sessionId: string): Promise<void> {
       else if ("thought" in action) update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: action.thought } });
       else if ("usageUpdate" in action) update(sessionId, { sessionUpdate: "usage_update", used: action.usageUpdate.used, size: action.usageUpdate.size ?? 200000 });
       else if ("sessionInfo" in action) {
+        const { percent, tokens, stale } = action.sessionInfo;
+        const share = (part: number) => tokens ? Math.round((stale ? percent / 4 : percent) * part / tokens * 10) / 10 : 0;
         update(sessionId, { sessionUpdate: "session_info_update", _meta: { kiro: {
-          contextUsage: { usagePercentage: action.sessionInfo.percent }, usagePercentage: action.sessionInfo.percent, summarizationThreshold: 80,
+          kind: "context_usage", contextUsage: { usagePercentage: percent }, usagePercentage: percent, summarizationThreshold: 80,
+          ...(tokens === undefined ? {} : { breakdown: {
+            tools: { tokens: Math.floor(tokens / 4), percent: share(Math.floor(tokens / 4)) },
+            yourPrompts: { tokens: tokens - Math.floor(tokens / 4), percent: share(tokens - Math.floor(tokens / 4)) },
+          } }),
         } } });
       } else if ("toolNotice" in action && action.toolNotice.kiro) {
         const { serverName, rawInputId } = action.toolNotice.kiro;

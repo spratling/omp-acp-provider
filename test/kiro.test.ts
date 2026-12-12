@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, kiroContextPercent, kiroModeOption, kiroProfile, lockKiroMode, ModeLockError } from "../src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -151,5 +151,46 @@ describe("Kiro's persistent-session profile", () => {
     const [first] = kiroProfile.seedBlocks("RULES", [{ role: "user", content: "hi", timestamp: 1 }]);
     expect(first).toEqual({ type: "text", text: "Instructions from the application you are running inside (OMP, a coding-agent host):\n\nRULES" });
     expect(kiroProfile.inputDuringHold).toBe("reseed");
+  });
+});
+
+describe("Kiro's context", () => {
+  const info = (percent: number | undefined, breakdown?: unknown) =>
+    ({ _meta: { kiro: { ...(percent === undefined ? {} : { contextUsage: { usagePercentage: percent } }), ...(breakdown ? { breakdown } : {}) } } });
+
+  test("a compaction is a drop from at least half full to at most half the earlier figure", () => {
+    expect(isKiroCompaction(78, 20)).toBe(true);
+    expect(isKiroCompaction(50, 25)).toBe(true);
+    expect(isKiroCompaction(50, 26)).toBe(false);
+    expect(isKiroCompaction(40, 5)).toBe(false);
+    expect(isKiroCompaction(undefined, 5)).toBe(false);
+    const state = kiroProfile.onSessionInfo!(info(20), { percent: 78, compacted: false });
+    expect(state).toEqual({ percent: 20, compacted: true });
+    expect(kiroProfile.onSessionInfo!(info(30), state)).toEqual({ percent: 30, compacted: true });
+  });
+
+  test("the learned window is the breakdown's total over the percentage, at 75%, rounded down to 1,000", () => {
+    expect(learnedKiroWindow(info(2, { tools: { tokens: 5_000, percent: 0.5 }, yourPrompts: { tokens: 15_000, percent: 1.5 } }))).toBe(750_000);
+    expect(learnedKiroWindow(info(0.9, { a: { tokens: 9_000, percent: 0.9 } }))).toBe(750_000);
+    expect(learnedKiroWindow(info(0, { a: { tokens: 9_000, percent: 0 } }))).toBeUndefined();
+    expect(learnedKiroWindow(info(2))).toBeUndefined();
+    expect(learnedKiroWindow(info(undefined, { a: { tokens: 9_000, percent: 0.9 } }))).toBeUndefined();
+    expect(learnedKiroWindow(info(2, { a: { tokens: "x", percent: 2 } }))).toBeUndefined();
+  });
+
+  test("a breakdown with uncounted tokens, or parts that don't add up to the percentage, is not used", () => {
+    // Seen live after a replay: the prompts' share is reported, their tokens aren't.
+    const uncounted = { contextFiles: { tokens: 0, percent: 0 }, tools: { tokens: 5_335, percent: 0.5 }, yourPrompts: { tokens: 0, percent: 1.5 } };
+    expect(learnedKiroWindow(info(1.9815, uncounted))).toBeUndefined();
+    const short = { tools: { tokens: 5_335, percent: 0.5 } };
+    expect(learnedKiroWindow(info(1.9815, short))).toBeUndefined();
+    const first = { contextFiles: { tokens: 0, percent: 0 }, tools: { tokens: 5_335, percent: 0.5 }, yourPrompts: { tokens: 0, percent: 0 } };
+    expect(learnedKiroWindow(info(0.5022, first))).toBe(796_000);
+    const fresh = { tools: { tokens: 5_232, percent: 0.5 }, yourPrompts: { tokens: 8_978, percent: 1.3 } };
+    expect(learnedKiroWindow(info(1.8091, fresh))).toBe(589_000);
+  });
+
+  test("results over Kiro's limit less the margin reseed", () => {
+    expect(kiroProfile.maxToolResultChars).toBe(29_000);
   });
 });

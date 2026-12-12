@@ -309,7 +309,7 @@ describe("ACP provider config and prompt", () => {
   async function runPersistentKiro(script: Record<string, unknown>, check: (run: {
     dir: string; send: (messages: unknown[]) => ReturnType<ReturnType<NonNullable<ProviderConfig["streamSimple"]>>["result"]>;
     notices: [string, string][]; log: () => string;
-  }) => Promise<void>) {
+  }) => Promise<void>, agentFields: Record<string, unknown> = {}) {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
     const recordPath = join(dir, "record.jsonl");
@@ -318,7 +318,7 @@ describe("ACP provider config and prompt", () => {
     const state = new Map();
     try {
       writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
-        { id: "kiro", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath], persistentSession: true },
+        { id: "kiro", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath], persistentSession: true, ...agentFields },
       ] }));
       process.env.PI_CODING_AGENT_DIR = dir;
       process.env.HOME = dir;
@@ -388,6 +388,29 @@ describe("ACP provider config and prompt", () => {
       expect(notices).toEqual([[text, "info"]]);
       expect(log()).toContain('"event":"notice"');
     });
+  });
+
+  test("Kiro, persistent: a learned window is stored and the restart notice shows once per model", async () => {
+    const turn = (text: string) => ({ actions: [{ text }, { sessionInfo: { percent: 2, tokens: 20_000 } }] });
+    await runPersistentKiro({ prompts: [turn("one"), turn("two")] }, async ({ dir, send, notices, log }) => {
+      const history: unknown[] = [{ role: "user", content: "a", timestamp: 1 }];
+      const first = await send(history);
+      history.push(first, { role: "user", content: "b", timestamp: 2 });
+      await send(history);
+      expect(JSON.parse(readFileSync(join(dir, "acp-provider", "kiro-context-learned.json"), "utf8"))).toEqual({ windows: { sonnet: 750_000 } });
+      expect(notices).toEqual([[
+        "Kiro sonnet: context capped at 128k this session, the model supports about 1M. Restart OMP to use up to 750k.", "info",
+      ]]);
+      expect(log()).toContain('"event":"kiro-window-learned","model":"sonnet","window":750000,"previous":null');
+    });
+  });
+
+  test("Kiro, persistent: an override for the model suppresses the restart notice", async () => {
+    await runPersistentKiro({ prompts: [{ actions: [{ text: "one" }, { sessionInfo: { percent: 2, tokens: 20_000 } }] }] },
+      async ({ send, notices }) => {
+        await send([{ role: "user", content: "a", timestamp: 1 }]);
+        expect(notices).toEqual([]);
+      }, { modelOverrides: { sonnet: { contextWindow: 128_000 } } });
   });
 
   test("the input-during-hold notice leaves out the percentage when Kiro has sent none", () => {

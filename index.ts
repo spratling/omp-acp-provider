@@ -11,7 +11,10 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, lockKiroMode } from "./src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, learnedKiroWindow, lockKiroMode } from "./src/kiro";
+import {
+  restartNotice, seedKiroWindows, startupKiroWindows, storeLearnedKiroWindow, learnedKiroWindows, windowDiffers,
+} from "./src/kiro-context";
 import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
@@ -84,6 +87,36 @@ function inputDuringHoldNotice(contextPercent: number | undefined): string {
     + "To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.";
 }
 
+/** Models whose restart notice this OMP process has shown, per OMP session: `<session id>\n<model id>`. */
+const windowNoticesShown = new Set<string>();
+
+/**
+ * Handles a Kiro model's window learned after a turn, on either path (decision W1). Updates the learned list when
+ * the model is missing from it (and from the seed) or its value differs by more than 10%, and shows the restart
+ * notice once per model per OMP session when the learned window differs from the one this session uses, unless an
+ * override sets the model's window. `auto` (the bare agent id) picks models per task and isn't learned.
+ */
+function recordLearnedWindow(agent: AgentConfig, modelId: string, learned: number, sessionWindow: number, sessionId: string,
+  log: SessionLog, noticeContext: Pick<ExtensionContext, "ui" | "hasUI"> | undefined): void {
+  if (modelId === agent.id) return;
+  const stored = { ...seedKiroWindows(), ...learnedKiroWindows(agentDirectory()) }[modelId];
+  if (windowDiffers(stored, learned)) {
+    try {
+      storeLearnedKiroWindow(agentDirectory(), modelId, learned);
+      log.write("kiro-window-learned", { model: modelId, window: learned, previous: stored ?? null });
+    } catch (error) {
+      log.write("kiro-window-store-failed", { model: modelId, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  if (agent.modelOverrides[modelId]?.contextWindow !== undefined) return;
+  const text = restartNotice(modelId, sessionWindow, learned);
+  const key = `${sessionId}\n${modelId}`;
+  if (!text || windowNoticesShown.has(key)) return;
+  windowNoticesShown.add(key);
+  log.write("notice", { text });
+  if (noticeContext?.hasUI) noticeContext.ui.notify(text, learned > sessionWindow ? "info" : "warning");
+}
+
 /** Request option fields that might tell a subagent's or a side request apart from the main session's. */
 const MARKER_OPTIONS = ["initiatorOverride", "promptCacheKey", "metadata", "requestMetadata", "taskBudget"] as const;
 
@@ -122,7 +155,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
   });
   const agents = readAgents();
   for (const agent of agents) {
-    const observedContextWindows = new Map<string, number>();
+    // Kiro: the seeded and learned windows, reported when OMP reads the model list (decision W1).
+    const observedContextWindows = agent.capabilities?.kiroAgentMode ? startupKiroWindows(agentDirectory()) : new Map<string, number>();
     const runtimeModels = readAgentRuntimeModelMetadata(agent);
     const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels))];
     pi.registerProvider(`acp-${agent.id}`, {
@@ -153,6 +187,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 idleTimeoutMs: agent.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
                 ...(getStreamIdleTimeoutMs() === undefined ? {} : { streamIdleTimeoutMs: getStreamIdleTimeoutMs() }),
                 onContextWindow: (modelId, size) => observedContextWindows.set(modelId, size),
+                onLearnedWindow: (modelId, learned, sessionWindow) =>
+                  recordLearnedWindow(agent, modelId, learned, sessionWindow, sessionId, log, noticeContext),
                 onReseed: (reason, contextPercent) => {
                   if (reason !== "input-during-hold" || !agent.capabilities?.kiroAgentMode) return;
                   const text = inputDuringHoldNotice(contextPercent);
@@ -259,12 +295,21 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                     }, { cancellationSignal: acpController.signal });
                   }
                   const run = session.prompt(prompt, { cancellationSignal: acpController.signal });
+                  // Kiro: the model's window, learned from updates after the model's first output (before it, Kiro
+                  // sizes its context for a default model).
+                  let sawModelOutput = false;
+                  let learnedWindow: number | undefined;
                   const updates = (async () => {
                     for (;;) {
                       const event = await session.nextUpdate();
                       armWatchdog();
                       if (event.kind === "stop") return;
                       const update = event.update;
+                      if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk"
+                        || update.sessionUpdate === "tool_call") sawModelOutput = true;
+                      if (update.sessionUpdate === "session_info_update" && agent.capabilities?.kiroAgentMode && sawModelOutput) {
+                        learnedWindow = learnedKiroWindow(update) ?? learnedWindow;
+                      }
                       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") append("text", update.content.text);
                       else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text") append("thinking", update.content.text);
                       else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") append("text", toolNotice({ sessionUpdate: update.sessionUpdate, title: update.title, status: update.status }));
@@ -280,6 +325,9 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                     }
                   })();
                   const [result] = await Promise.all([run, updates]);
+                  if (learnedWindow !== undefined && typeof model.contextWindow === "number") {
+                    recordLearnedWindow(agent, observedModelId, learnedWindow, model.contextWindow, sessionId, sessionLog(), noticeContext);
+                  }
                   if (result.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn");
                   if (result.stopReason === "refusal") throw new Error("ACP agent refused the prompt");
                   if (agent.capabilities?.tokenUsage) {

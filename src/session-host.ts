@@ -14,7 +14,18 @@ import {
 import { composeOmpSystemPrompt, inputPromptBlocks, type PromptBlock } from "./prompt-render";
 import type { SessionLog } from "./session-log";
 import { createHoldToolBridge, mcpToolContent, type HeldCall, type HoldToolBridge } from "./tool-bridge";
-import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./usage-mapper";
+import { applyContextUsage, mapPromptUsage, scaledContextTokens, type ContextUsageState } from "./usage-mapper";
+
+/** The characters of a tool result's text blocks together; images don't count. */
+function toolResultChars(content: readonly unknown[] | string): number {
+  if (typeof content === "string") return content.length;
+  let chars = 0;
+  for (const block of content) {
+    const text = (block as { type?: unknown; text?: unknown } | null);
+    if (text?.type === "text" && typeof text.text === "string") chars += text.text.length;
+  }
+  return chars;
+}
 
 /** A host that has served only one request closes after this long idle. */
 export const FIRST_REQUEST_IDLE_MS = 5 * 60 * 1000;
@@ -55,6 +66,11 @@ export type SessionHostOptions = {
   onClosed?: (host: SessionHost) => void;
   /** What differs between agents; defaults to `profileFor(agent)`. */
   profile?: AgentProfile;
+  /**
+   * Called after a step with the model's window learned from the agent's updates (Kiro), and the window OMP uses
+   * for the model this session.
+   */
+  onLearnedWindow?: (modelId: string, window: number, sessionWindow: number) => void;
   /** Called on every reseed, with the agent's last context percentage in the session being replaced, if any. */
   onReseed?: (reason: ReseedReason, contextPercent: number | undefined) => void;
 };
@@ -97,6 +113,9 @@ export class SessionHost implements ProviderSessionState {
   #options: SessionHostOptions;
   #profile: AgentProfile;
   #contextPercent: ContextPercentState = { compacted: false };
+  /** Whether the model has produced output in this ACP session; before that, Kiro sizes its context for a default model. */
+  #sawModelOutput = false;
+  #learnedWindow: number | undefined;
   #closed = false;
   #generation = 0;
   #process?: AgentProcess;
@@ -197,14 +216,14 @@ export class SessionHost implements ProviderSessionState {
     if (outcome.kind === "toolUse") {
       const ompId = randomUUID();
       this.#held = { call: outcome.call, ompId };
-      applyContextUsage(writer.message.usage, undefined, this.#contextUsage);
+      this.#reportContext(writer.message.usage, model);
       writer.toolCall({ name: outcome.call.name, arguments: outcome.call.arguments }, ompId);
       recordStep(this.ledger, messages, writer.message as Message, ompId);
       this.#options.log.write("hold-start", { tool: outcome.call.name, ompToolCallId: ompId });
       writer.finish("toolUse");
       result = { kind: "done" };
     } else if (outcome.kind === "end") {
-      applyContextUsage(writer.message.usage, undefined, this.#contextUsage);
+      this.#reportContext(writer.message.usage, model);
       if (this.#options.agent.capabilities?.tokenUsage) {
         const usage = mapPromptUsage(this.#runUsage, model);
         if (usage) Object.assign(writer.message.usage, usage);
@@ -234,7 +253,9 @@ export class SessionHost implements ProviderSessionState {
     const systemPrompt = composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true);
     const plan = planRequest(messages, {
       model: selected ?? "", systemKey: systemKeyOf(systemPrompt), toolsKey: toolsKeyOf(context.tools ?? []),
-    }, this.ledger, { state: this.state, callHeld: this.#held !== undefined, model: this.#model ?? "" });
+    }, this.ledger, {
+      state: this.state, callHeld: this.#held !== undefined, model: this.#model ?? "", compacted: this.#contextPercent.compacted,
+    });
     if (plan.kind === "reseed") {
       await this.#reseed(plan.reason, model, context, messages, selected);
       return;
@@ -242,6 +263,12 @@ export class SessionHost implements ProviderSessionState {
     const held = this.#held;
     if (plan.toolResult && (!held || held.ompId !== plan.toolResult.toolCallId || !held.call.open)) {
       await this.#reseed("run-failed", model, context, messages, selected);
+      return;
+    }
+    const maxResultChars = this.#profile.maxToolResultChars;
+    if (plan.toolResult && maxResultChars !== undefined && toolResultChars(plan.toolResult.content) > maxResultChars) {
+      this.#options.log.write("result-too-large", { chars: toolResultChars(plan.toolResult.content), limit: maxResultChars });
+      await this.#reseed("result-too-large", model, context, messages, selected);
       return;
     }
     if (plan.toolResult && plan.input.length > 0 && (this.#queue.length > 0 || this.#profile.inputDuringHold === "reseed")) {
@@ -282,6 +309,8 @@ export class SessionHost implements ProviderSessionState {
     this.#options.log.write("plan", { kind: "reseed", reason });
     const contextPercent = this.#contextPercent.percent;
     this.#contextPercent = { compacted: false };
+    this.#sawModelOutput = false;
+    this.#learnedWindow = undefined;
     this.#options.onReseed?.(reason, contextPercent);
     await this.#teardown(`Reseeded: ${reason}`);
     const generation = this.#generation;
@@ -352,6 +381,7 @@ export class SessionHost implements ProviderSessionState {
       sessionId: this.#session.sessionId, configId: this.#modelConfigId, value: selected,
     });
     this.#model = selected;
+    this.#sawModelOutput = false;
     this.#options.log.write("model-set", { model: selected });
   }
 
@@ -450,22 +480,34 @@ export class SessionHost implements ProviderSessionState {
     this.#armWatchdog();
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
+        this.#sawModelOutput = true;
         if (update.content?.type === "text") this.#emit("text", update.content.text);
         return;
       case "agent_thought_chunk":
+        this.#sawModelOutput = true;
         if (update.content?.type === "text") this.#emit("thinking", update.content.text);
         return;
       case "tool_call":
       case "tool_call_update": {
+        this.#sawModelOutput = true;
         if (this.#profile.isBridgeCall(update)) return;
         if (update.sessionUpdate === "tool_call") {
           this.#options.log.write("builtin-tool-seen", { title: update.title ?? null, toolName: this.#profile.toolName(update) });
         }
         return;
       }
-      case "session_info_update":
-        if (this.#profile.onSessionInfo) this.#contextPercent = this.#profile.onSessionInfo(update, this.#contextPercent);
+      case "session_info_update": {
+        if (this.#profile.onSessionInfo) {
+          const previous = this.#contextPercent;
+          this.#contextPercent = this.#profile.onSessionInfo(update, previous);
+          if (!previous.compacted && this.#contextPercent.compacted) {
+            this.#options.log.write("kiro-compacted", { from: previous.percent ?? null, to: this.#contextPercent.percent ?? null });
+          }
+        }
+        const learned = this.#sawModelOutput ? this.#profile.learnWindow?.(update) : undefined;
+        if (learned !== undefined) this.#learnedWindow = learned;
         return;
+      }
       case "usage_update": {
         if (Number.isInteger(update.size) && update.size > 0) this.#options.onContextWindow?.(this.#observedModelId, update.size);
         const scratch = { contextTokens: undefined } as unknown as Usage;
@@ -474,6 +516,25 @@ export class SessionHost implements ProviderSessionState {
       }
       default:
         return;
+    }
+  }
+
+  /**
+   * Sets `contextTokens` for the step. With a profile that reads a context percentage (Kiro): the full window after a
+   * Kiro compaction, so OMP compacts at once; otherwise the percentage scaled to the window; nothing before the first
+   * percentage. Otherwise the last `usage_update`. Then passes on a window learned during the step.
+   */
+  #reportContext(usage: Usage, model: StepModel): void {
+    const window = model.contextWindow;
+    if (!this.#profile.onSessionInfo) applyContextUsage(usage, undefined, this.#contextUsage);
+    else if (typeof window === "number" && window > 0) {
+      const { percent, compacted } = this.#contextPercent;
+      if (compacted) usage.contextTokens = window;
+      else if (percent !== undefined) usage.contextTokens = scaledContextTokens(window, percent);
+    }
+    if (this.#learnedWindow !== undefined && typeof window === "number") {
+      this.#options.onLearnedWindow?.(this.#observedModelId, this.#learnedWindow, window);
+      this.#learnedWindow = undefined;
     }
   }
 
