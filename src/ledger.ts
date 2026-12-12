@@ -21,7 +21,11 @@ export type ReseedReason =
   | "system-changed"
   | "tools-changed"
   | "history-diverged"
-  | "input-during-hold";
+  | "input-during-hold"
+  /** Kiro compacted the session on its own, and OMP's history has since changed (after OMP compacted). */
+  | "agent-compacted"
+  /** A held call's result is over what the agent passes on whole. */
+  | "result-too-large";
 
 export type Plan =
   | { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
@@ -54,7 +58,7 @@ export function planRequest(
   messages: readonly Message[],
   request: { model: string; systemKey: string; toolsKey: string },
   state: HostLedger,
-  host: { state: HostState; callHeld: boolean; model: string | undefined },
+  host: { state: HostState; callHeld: boolean; model: string | undefined; compacted?: boolean },
 ): Plan {
   if (host.state === "closed") return { kind: "reseed", reason: "no-session" };
   if (host.state === "dead") return { kind: "reseed", reason: "process-died" };
@@ -63,7 +67,7 @@ export function planRequest(
   if (request.systemKey !== state.systemKey) return { kind: "reseed", reason: "system-changed" };
   if (request.toolsKey !== state.toolsKey) return { kind: "reseed", reason: "tools-changed" };
   const plan = planTurn(messages as Message[], state.ledger);
-  if (plan.kind !== "resume") return { kind: "reseed", reason: "history-diverged" };
+  if (plan.kind !== "resume") return { kind: "reseed", reason: host.compacted ? "agent-compacted" : "history-diverged" };
   return { kind: "resume", ...(plan.toolResult ? { toolResult: plan.toolResult } : {}), input: plan.input };
 }
 

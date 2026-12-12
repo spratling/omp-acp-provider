@@ -103,6 +103,14 @@ describe("planRequest", () => {
       .toEqual({ kind: "reseed", reason: "history-diverged" });
   });
 
+  test("after a Kiro compaction, a changed history reseeds with agent-compacted, and a matching one resumes", () => {
+    const state = freshLedger([user("hi")], assistant("hello"));
+    const compactedHost = { ...openHost, compacted: true };
+    expect(planRequest([user("summary"), user("next")], request, state, compactedHost))
+      .toEqual({ kind: "reseed", reason: "agent-compacted" });
+    expect(planRequest([user("hi"), assistant("hello"), user("next")], request, state, compactedHost).kind).toBe("resume");
+  });
+
   test("a pending call needs its result first", () => {
     const first = [user("read a")];
     const state = freshLedger(first, assistant("reading", "call-1"), "call-1");

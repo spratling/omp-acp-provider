@@ -1,0 +1,28 @@
+{
+  "note": "75% of each Kiro model's window as measured on 2026-12-11 (kiro-cli 3.10.2), rounded down to 1,000 tokens. See \"Follow-up to K8\" in plans/kiro-persistent-sessions-design.md. The learned file overrides these values.",
+  "windows": {
+    "amazon-ergo": 729000,
+    "claude-opus-5.5": 875000,
+    "claude-sonnet-5.5": 875000,
+    "claude-haiku-5.5": 874000,
+    "gpt-5.6-sol": 1504000,
+    "gpt-5.6-terra": 1506000,
+    "gpt-5.6-luna": 1506000,
+    "grok-4.7": 714000,
+    "kimi-k3": 1422000,
+    "claude-opus-5": 875000,
+    "claude-sonnet-5": 862000,
+    "claude-opus-4.8": 874000,
+    "claude-opus-4.7": 441000,
+    "claude-opus-4.6": 631000,
+    "claude-sonnet-4.6": 637000,
+    "claude-opus-4.5": 127000,
+    "claude-sonnet-4.5": 127000,
+    "claude-haiku-4.5": 127000,
+    "deepseek-3.2": 118000,
+    "minimax-m2.5": 142000,
+    "minimax-m2.1": 149000,
+    "glm-5": 144000,
+    "qwen3-coder-next": 190000
+  }
+}

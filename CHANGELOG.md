@@ -8,7 +8,7 @@ upstream's.
 ### Changed
 
 - `claude`, `kiro`: `persistentSession` defaults to `true`, so the session stays open across OMP's requests unless an entry sets
-  `false`. Until Kiro's large-result handling lands, Kiro tool results over 30,000 characters are cut on this path.
+  `false`.
 
 - `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
   rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
@@ -24,6 +24,13 @@ upstream's.
   before anything is sent, and OMP's system prompt goes at the head of the first message. A message sent while a tool runs
   restarts the session with the conversation replayed, and OMP shows a notice suggesting a follow-up message instead.
   `persistentSession`, `holdLimitMs` and `idleTimeoutMs` are now accepted on `kiro`; an older plugin refuses to load with them.
+- `kiro`: on the persistent path, a tool result over 29,000 characters starts a new session with the whole result in the
+  replay (`result-too-large`), since Kiro would cut it to its head and tail; the context figure OMP sees is Kiro's percentage
+  scaled so Kiro's 80% is the full window, so OMP compacts first; a Kiro compaction anyway is detected (`kiro-compacted`), the
+  context is reported full, and OMP's compacted history starts a new session (`agent-compacted`).
+- `kiro`: a context window per Kiro model, seeded with values measured for kiro-cli 3.10.2's models and learned after each
+  Kiro turn into `~/.omp/agent/acp-provider/kiro-context-learned.json`. A learned value applies at the next OMP start; OMP shows a
+  notice when it differs from the one in use. An override in `modelOverrides` wins and turns the notice off.
 - The persistent path logs the agent's name and version from ACP `initialize` (`agent-version`) when the agent sends them;
   kiro-cli 3.10.2 doesn't.
 - `kiro`: Kiro's usage-limit and overage-limit errors are reported as usage limits, so OMP's fallback switches model.

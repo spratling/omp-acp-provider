@@ -625,4 +625,88 @@ describe("SessionHost with Kiro's profile", () => {
     const second = await kiroRequest(host, [user("a"), first.message, toolResult(call, "x")]);
     expect(second.text).toBe("after the drop");
   });
+
+  const usageOf = (reply: Awaited<ReturnType<typeof request>>) => reply.message.usage.contextTokens;
+
+  test("CUJ 4: the context figure is Kiro's percentage scaled so 80% is the full window, and nothing before the first", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ text: "no percentage yet" }] },
+      { actions: [{ sessionInfo: { percent: 40 } }, { text: "forty" }] },
+      { actions: [{ sessionInfo: { percent: 90 } }, { text: "ninety" }] },
+    ] });
+    const host = env.makeHost();
+    const history: Message[] = [user("a")];
+    const first = await kiroRequest(host, history);
+    expect(usageOf(first)).toBeUndefined();
+    history.push(first.message, user("b"));
+    const second = await kiroRequest(host, history);
+    expect(usageOf(second)).toBe(100_000);
+    history.push(second.message, user("c"));
+    expect(usageOf(await kiroRequest(host, history))).toBe(200_000);
+  });
+
+  test("CUJ 4: a Kiro compaction during a step reports the full window until OMP compacts, then reseeds with agent-compacted", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ sessionInfo: { percent: 76 } }, { text: "working" }, { sessionInfo: { percent: 20 } },
+        { call: { name: "read", arguments: {} }, echo: true }, { sessionInfo: { percent: 22 } }, { text: " more" }] },
+      { actions: [{ sessionInfo: { percent: 5 } }, { text: "fresh" }] },
+    ] });
+    const host = env.makeHost();
+    const history: Message[] = [user("long task")];
+    const first = await kiroRequest(host, history);
+    expect(first.message.stopReason).toBe("toolUse");
+    expect(usageOf(first)).toBe(200_000);
+    expect(env.logEvents().find(entry => entry.event === "kiro-compacted")).toMatchObject({ from: 76, to: 20 });
+    history.push(first.message, toolResult(toolCallOf(first.message), "x"));
+    const second = await kiroRequest(host, history);
+    expect(usageOf(second)).toBe(200_000);
+    const compacted: Message[] = [user("summary of the long task"), user("go on")];
+    const third = await kiroRequest(host, compacted);
+    expect(third.text).toBe("fresh");
+    expect(env.plans()).toEqual(["no-session", "resume", "agent-compacted"]);
+    expect(usageOf(third)).toBe(12_500);
+  });
+
+  test("CUJ 4: a Kiro compaction while a call is held is reported on the next step", async () => {
+    const env = setupKiro({ prompts: [{ actions: [
+      { sessionInfo: { percent: 70 } }, { startCall: { name: "bash", arguments: {} } }, { sleep: 150 },
+      { sessionInfo: { percent: 15 } }, { awaitCalls: true, echo: true },
+    ] }] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("a")]);
+    expect(usageOf(first)).toBe(175_000);
+    await Bun.sleep(300);
+    const second = await kiroRequest(host, [user("a"), first.message, toolResult(toolCallOf(first.message), "done")]);
+    expect(second.text).toBe("result: done");
+    expect(usageOf(second)).toBe(200_000);
+  });
+
+  test("CUJ 3: a result at the limit is answered; one character more reseeds with the whole result in the replay", async () => {
+    const env = setupKiro({ kiroTruncateResults: true, prompts: [
+      { actions: [{ call: { name: "read", arguments: { path: "1" } } }, { call: { name: "read", arguments: { path: "2" } } }] },
+      { actions: [{ text: "read it all" }] },
+    ] });
+    const host = env.makeHost();
+    const history: Message[] = [user("read two files")];
+    const first = await kiroRequest(host, history);
+    history.push(first.message, toolResult(toolCallOf(first.message), "a".repeat(29_000)));
+    const second = await kiroRequest(host, history);
+    expect(env.records().filter(entry => entry.event === "toolResult")[0]?.text).toHaveLength(29_000);
+    const big = `${"b".repeat(29_000)}MIDDLE-MARKER`;
+    history.push(second.message, toolResult(toolCallOf(second.message), big));
+    const third = await kiroRequest(host, history);
+    expect(third.text).toBe("read it all");
+    expect(env.plans()).toEqual(["no-session", "resume", "result-too-large"]);
+    expect(promptText(env.received("session/prompt")[1])).toContain("MIDDLE-MARKER");
+    expect(env.logEvents().find(entry => entry.event === "result-too-large")).toMatchObject({ chars: 29_013, limit: 29_000 });
+  });
+
+  test("a window is learned only after the model's first output, and passed on with the session's window", async () => {
+    const learned: [string, number, number][] = [];
+    const env = setupKiro({ prompts: [{ actions: [
+      { sessionInfo: { percent: 1, tokens: 9_000 } }, { text: "hi" }, { sessionInfo: { percent: 2, tokens: 20_000 } },
+    ] }] });
+    await kiroRequest(env.makeHost({ onLearnedWindow: (model, window, sessionWindow) => learned.push([model, window, sessionWindow]) }), [user("a")]);
+    expect(learned).toEqual([["sonnet", 750_000, 200_000]]);
+  });
 });

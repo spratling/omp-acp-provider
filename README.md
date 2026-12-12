@@ -225,9 +225,15 @@ fallback, on both paths:
   ("Kiro usage limit reached (monthly limit). ..."), so OMP moves to the next model in the chain, e.g.
   `acp-kiro/kiro/claude-sonnet-5.5: [openrouter/...]`. Kiro names no reset time. The short "using credits faster than your rate
   limit allows" throttle is left to OMP's retry.
-- **Context size.** Kiro summarizes a session on its own at 80% of the model's context. The plugin reports 128k tokens for Kiro
-  models by default, so OMP compacts long before that; if you set a larger `contextWindow` in `modelOverrides`, keep it under
-  about 75% of the model's real window.
+- **Context size.** Kiro summarizes a session on its own at 80% of the model's context, so the window the plugin reports to OMP
+  for each Kiro model is 75% of the model's real window. Kiro doesn't tell clients a model's window, so the plugin keeps a
+  list: it ships with values measured for Kiro's models (kiro-cli 3.10.2), and after a Kiro turn whose context figures are
+  complete it estimates the model's window from them and stores it in `~/.omp/agent/acp-provider/kiro-context-learned.json` when the model is new or
+  its value changed by more than 10%. A model in neither starts at 128k; `auto` always does, since it picks models per task.
+  OMP reads a provider's models only at startup, so a learned value takes effect at the next start; when it differs from the
+  one in use, OMP shows a notice once per model per session, for example "Kiro claude-sonnet-5.5: context capped at 128k this
+  session, the model supports about 1M. Restart OMP to use up to 750k." A `contextWindow` in `modelOverrides` always wins and
+  turns the notice off for that model; keep it under about 75% of the model's real window.
 
 Kiro bills in credits and reports neither tokens nor credits over ACP, so OMP shows Kiro turns as 0 tokens and $0. Kiro's own
 records (`~/.kiro/sessions/`) hold the credits per turn.
@@ -292,12 +298,17 @@ stalls), with these differences:
   without a replay. (Ctrl+Q is OMP's default for `app.message.followUp`; the notice says Ctrl+Q even if you remapped it.)
 - **Hold limit.** 55 minutes (`holdLimitMs`'s default) is the longest hold tested with Kiro. Longer values aren't refused.
 - **Usage limits** are recognized on this path too, as described in "Kiro as the fallback".
-- **Large tool results are cut, for now.** Kiro trims any tool result over 30,000 characters to its beginning and end, and the
-  model doesn't see the middle. On the one-shot path the result travels in the replayed conversation and isn't trimmed. A
-  coming change starts a new session for such results instead; until then, set `persistentSession: false` if you need them
-  whole.
-- **Context** is handled as on the one-shot path for now: the plugin reports the configured window, so keep any larger
-  `contextWindow` under about 75% of the model's real window.
+- **Large tool results.** Kiro trims any tool result over 30,000 characters to its beginning and end, and the model doesn't see
+  the middle. When a result's text is over 29,000 characters, the plugin starts a new session instead of answering the held
+  call, and the replayed conversation carries the whole result, which Kiro doesn't trim. The log shows `result-too-large`.
+- **The context figure.** Kiro reports only how full its context is, as a percentage, and adds content OMP can't see (its own
+  prompt, skills, workspace details). So the plugin reports the context to OMP as that percentage scaled to the window, with
+  Kiro's 80% as the full window: at 40% a 128k window shows 64k. OMP's compaction (by default at the window less 15%) then
+  always runs before Kiro's. The figure is scaled, not counted; until Kiro sends its first percentage in a session, OMP uses
+  its own estimate.
+- **If Kiro compacts anyway.** A drop from at least half full to half that or less is taken as a Kiro compaction, logged as
+  `kiro-compacted`. The plugin then reports a full context, so OMP compacts at its next check, and when OMP's compacted history
+  arrives it starts a new session (`agent-compacted`) instead of replaying the history Kiro had already summarized.
 
 **Rolling back.** A plugin version from before Kiro's persistent sessions runs Kiro one-shot, and Claude one-shot unless its
 entry sets `persistentSession: true`. If you set `persistentSession` on `kiro`, that version rejects the key and doesn't load at

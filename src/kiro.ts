@@ -5,6 +5,7 @@ import { classifyMessage } from "@oh-my-pi/pi-ai/error";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentProfile } from "./agent-profile";
 import { BRIDGE_SERVER_NAME, KIRO_BRIDGE_TITLE_PREFIX } from "./agent-process";
+import { LEARNED_WINDOW_SHARE } from "./kiro-context";
 import { replayBlocks } from "./prompt-render";
 
 /**
@@ -174,6 +175,48 @@ export function kiroContextPercent(update: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+/** Kiro cuts any MCP tool result over this many characters to a head-and-tail preview (decision D2). */
+export const KIRO_MAX_TOOL_RESULT_CHARS = 30_000;
+/** Room below Kiro's limit, for text Kiro or the bridge adds around the result. */
+export const KIRO_TOOL_RESULT_MARGIN = 1_000;
+
+/**
+ * Whether a percentage drop means Kiro compacted the session: from at least half full to at most half the earlier
+ * figure. Check K4 found no compaction signal, so this drop is the only rule; it is set high so normal changes don't
+ * trigger it.
+ */
+export function isKiroCompaction(previous: number | undefined, next: number): boolean {
+  return previous !== undefined && previous >= 50 && next <= previous / 2;
+}
+
+/**
+ * The model's window from a `session_info_update`: the breakdown's token total divided by the percentage, times
+ * 0.75 (the estimate's error and Kiro's 80% compaction point), rounded down to 1,000. Undefined when a field is
+ * missing, the percentage is zero, or the token counts are incomplete. Kiro doesn't always count a category's
+ * tokens: after a replay it sent `yourPrompts` with 1.5% of the context but 0 tokens. So no category may have a
+ * share of the context and no tokens, and the categories' own percentages, each rounded to 0.1, must add up to the
+ * overall one within 0.3 points plus 10%.
+ */
+export function learnedKiroWindow(update: unknown): number | undefined {
+  const meta = (update as { _meta?: { kiro?: { breakdown?: unknown } } })._meta?.kiro;
+  const percent = kiroContextPercent(update);
+  if (!meta || typeof meta.breakdown !== "object" || meta.breakdown === null || !percent) return undefined;
+  let tokens = 0;
+  let parts = 0;
+  for (const entry of Object.values(meta.breakdown)) {
+    const { tokens: count, percent: share } = (entry ?? {}) as { tokens?: unknown; percent?: unknown };
+    if (typeof count === "number" && Number.isFinite(count) && count > 0) tokens += count;
+    if (typeof share === "number" && Number.isFinite(share) && share > 0) {
+      parts += share;
+      if (!(typeof count === "number" && count > 0)) return undefined;
+    }
+  }
+  if (tokens === 0) return undefined;
+  if (Math.abs(parts - percent) > 0.3 + percent * 0.1) return undefined;
+  // A tiny tolerance keeps floating-point error (9,000 / 0.009) from rounding a whole 1,000 down.
+  return Math.floor((tokens * 100 * LEARNED_WINDOW_SHARE) / percent / 1000 + 1e-9) * 1000;
+}
+
 type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kiro?: { serverName?: unknown } } };
 
 /**
@@ -211,6 +254,9 @@ export const kiroProfile: AgentProfile = {
   inputDuringHold: "reseed",
   onSessionInfo: (update, state) => {
     const percent = kiroContextPercent(update);
-    return percent === undefined ? state : { ...state, percent };
+    if (percent === undefined) return state;
+    return { percent, compacted: state.compacted || isKiroCompaction(state.percent, percent) };
   },
+  learnWindow: update => learnedKiroWindow(update),
+  maxToolResultChars: KIRO_MAX_TOOL_RESULT_CHARS - KIRO_TOOL_RESULT_MARGIN,
 };

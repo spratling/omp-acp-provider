@@ -46,8 +46,15 @@ export type AgentProfile = {
    * "reseed": reseed with `input-during-hold`.
    */
   inputDuringHold: "prompt" | "reseed";
-  /** Reads Kiro's context percentage; the host keeps the returned state. Not used by Claude. */
+  /**
+   * Reads Kiro's context percentage and detects a Kiro compaction; the host keeps the returned state. With it, the
+   * host reports `contextTokens` scaled from the percentage instead of `usage_update`. Not used by Claude.
+   */
   onSessionInfo?(update: unknown, state: ContextPercentState): ContextPercentState;
+  /** The model's window estimated from a `session_info_update`, already scaled to the share the plugin uses. */
+  learnWindow?(update: unknown): number | undefined;
+  /** A held call's result with more text than this reseeds with `result-too-large` instead of being answered. */
+  maxToolResultChars?: number;
 };
 
 function claudeToolName(update: ToolCallUpdate): string | null {

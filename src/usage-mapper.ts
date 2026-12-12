@@ -47,3 +47,14 @@ export function applyContextUsage(usage: Usage, update: { used?: unknown } | und
   if (used !== undefined && !(used === 0 && (state.last ?? 0) > 0)) state.last = used;
   if (state.last !== undefined) usage.contextTokens = state.last;
 }
+
+/** Kiro compacts a session on its own at this percentage of the model's window. */
+export const KIRO_COMPACTION_PERCENT = 80;
+
+/**
+ * The `contextTokens` reported for Kiro: its context percentage scaled so that Kiro's 80% maps to the full window
+ * the plugin reports, `min(window, window x percent / 80)`. OMP compacts below its full window, so before Kiro does.
+ */
+export function scaledContextTokens(window: number, percent: number): number {
+  return Math.min(window, Math.round(window * percent / KIRO_COMPACTION_PERCENT));
+}
