@@ -235,8 +235,10 @@ fallback, on both paths:
   session, the model supports about 1M. Restart OMP to use up to 750k." A `contextWindow` in `modelOverrides` always wins and
   turns the notice off for that model; keep it under about 75% of the model's real window.
 
-Kiro bills in credits and reports neither tokens nor credits over ACP, so OMP shows Kiro turns as 0 tokens and $0. Kiro's own
-records (`~/.kiro/sessions/`) hold the credits per turn.
+Kiro bills in credits and reports no token counts, so OMP shows Kiro turns as 0 tokens and $0, with the credits in OMP's
+credit figure. Kiro reports a session's running credit total when a run ends, so on the persistent path a run's credits land on
+its last request, and a run that ends because the plugin starts a new session reports none. Kiro's own records
+(`~/.kiro/sessions/`) hold every turn's credits.
 
 ### Claude: the weekly limit
 

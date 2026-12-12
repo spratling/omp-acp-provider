@@ -217,6 +217,25 @@ export function learnedKiroWindow(update: unknown): number | undefined {
   return Math.floor((tokens * 100 * LEARNED_WINDOW_SHARE) / percent / 1000 + 1e-9) * 1000;
 }
 
+/**
+ * The credits a Kiro ACP session has used so far, from a `session_info_update` of kind `session_usage`
+ * (`_meta.kiro.credits[].usage`, unit `credit`); undefined for any other update. Kiro sends it when a run ends.
+ */
+export function kiroSessionCredits(update: unknown): number | undefined {
+  const meta = (update as { _meta?: { kiro?: { kind?: unknown; credits?: unknown } } })._meta?.kiro;
+  if (meta?.kind !== "session_usage" || !Array.isArray(meta.credits)) return undefined;
+  let total = 0;
+  let found = false;
+  for (const entry of meta.credits) {
+    const { usage, unit } = (entry ?? {}) as { usage?: unknown; unit?: unknown };
+    if (unit === "credit" && typeof usage === "number" && Number.isFinite(usage) && usage >= 0) {
+      total += usage;
+      found = true;
+    }
+  }
+  return found ? total : undefined;
+}
+
 type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kiro?: { serverName?: unknown } } };
 
 /**
@@ -258,5 +277,6 @@ export const kiroProfile: AgentProfile = {
     return { percent, compacted: state.compacted || isKiroCompaction(state.percent, percent) };
   },
   learnWindow: update => learnedKiroWindow(update),
+  sessionCredits: update => kiroSessionCredits(update),
   maxToolResultChars: KIRO_MAX_TOOL_RESULT_CHARS - KIRO_TOOL_RESULT_MARGIN,
 };

@@ -31,6 +31,8 @@ upstream's.
 - `kiro`: a context window per Kiro model, seeded with values measured for kiro-cli 3.10.2's models and learned after each
   Kiro turn into `~/.omp/agent/acp-provider/kiro-context-learned.json`. A learned value applies at the next OMP start; OMP shows a
   notice when it differs from the one in use. An override in `modelOverrides` wins and turns the notice off.
+- `kiro`: credits. Each request reports the credits Kiro used for it, from Kiro's running session total, in OMP's credit
+  figure. On the persistent path a run's credits land on its last request; a run ended by a new session reports none.
 - The persistent path logs the agent's name and version from ACP `initialize` (`agent-version`) when the agent sends them;
   kiro-cli 3.10.2 doesn't.
 - `kiro`: Kiro's usage-limit and overage-limit errors are reported as usage limits, so OMP's fallback switches model.

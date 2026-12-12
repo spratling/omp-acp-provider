@@ -709,4 +709,35 @@ describe("SessionHost with Kiro's profile", () => {
     await kiroRequest(env.makeHost({ onLearnedWindow: (model, window, sessionWindow) => learned.push([model, window, sessionWindow]) }), [user("a")]);
     expect(learned).toEqual([["sonnet", 750_000, 200_000]]);
   });
+
+  test("credits: each step reports the increase in Kiro's running total, so a run's credits land on its last step", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ call: { name: "read", arguments: {} }, echo: true }, { text: " done" }, { sessionCredits: 0.12 }] },
+      { actions: [{ text: "again" }, { sessionCredits: 0.2 }] },
+    ] });
+    const host = env.makeHost();
+    const history: Message[] = [user("a")];
+    const first = await kiroRequest(host, history);
+    expect(first.message.usage.credits).toBeUndefined();
+    history.push(first.message, toolResult(toolCallOf(first.message), "x"));
+    const second = await kiroRequest(host, history);
+    expect(second.message.usage.credits?.cost).toBeCloseTo(0.12);
+    history.push(second.message, user("b"));
+    const third = await kiroRequest(host, history);
+    expect(third.message.usage.credits?.cost).toBeCloseTo(0.08);
+  });
+
+  test("credits: a replaced session's unreported credits go on the next step", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ startCall: { name: "bash", arguments: {} } }, { sleep: 100 }, { sessionCredits: 0.05 }, { awaitCalls: true }] },
+      { actions: [{ text: "replayed" }, { sessionCredits: 0.03 }] },
+    ] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("a")]);
+    expect(first.message.usage.credits).toBeUndefined();
+    await Bun.sleep(200);
+    const second = await kiroRequest(host, [user("a"), first.message, toolResult(toolCallOf(first.message), "x"), user("steer")]);
+    expect(env.plans()).toEqual(["no-session", "input-during-hold"]);
+    expect(second.message.usage.credits?.cost).toBeCloseTo(0.08);
+  });
 });

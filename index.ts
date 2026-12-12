@@ -11,7 +11,7 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, learnedKiroWindow, lockKiroMode } from "./src/kiro";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroSessionCredits, learnedKiroWindow, lockKiroMode } from "./src/kiro";
 import {
   restartNotice, seedKiroWindows, startupKiroWindows, storeLearnedKiroWindow, learnedKiroWindows, windowDiffers,
 } from "./src/kiro-context";
@@ -309,6 +309,11 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                         || update.sessionUpdate === "tool_call") sawModelOutput = true;
                       if (update.sessionUpdate === "session_info_update" && agent.capabilities?.kiroAgentMode && sawModelOutput) {
                         learnedWindow = learnedKiroWindow(update) ?? learnedWindow;
+                      }
+                      if (update.sessionUpdate === "session_info_update" && agent.capabilities?.kiroAgentMode) {
+                        // A fresh session per request, so its running total is this request's credits.
+                        const credits = kiroSessionCredits(update);
+                        if (credits !== undefined) message.usage.credits = { cost: credits };
                       }
                       if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") append("text", update.content.text);
                       else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.type === "text") append("thinking", update.content.text);

@@ -291,6 +291,13 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
+  test("Kiro, one-shot: the session's credits are the request's credits", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [{ text: "done" }, { sessionCredits: 0.036 }] }] },
+      ({ reply }) => {
+        expect(reply.usage.credits).toEqual({ cost: 0.036 });
+      });
+  });
+
   test("Kiro: a usage-limit error becomes a usage limit OMP can fall back on", async () => {
     await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [{ error: {
       code: -32000, message: "You've reached your monthly usage limit. Please return next month to continue building.",
