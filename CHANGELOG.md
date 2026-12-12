@@ -3,6 +3,38 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## 0.3.2 - 2026-12-12
+
+### Fixed
+
+- `claude`, `kiro` (persistent sessions): an abort (Esc), a stalled stream or a closed session while the agent is starting no
+  longer lets the start finish and send the prompt. The agent is stopped, even one that hasn't answered `initialize` yet. An
+  abort ends the request as aborted rather than as an agent error; a stall ends it with the stall error. The same holds while a
+  resumed session switches models. A start stuck in `initialize`, `session/new` or Kiro's mode lock now ends at OMP's stream
+  idle timeout instead of waiting forever.
+- `claude`, `kiro` (persistent sessions): a start that fails (Kiro's mode lock, `session/new`, the model selection) stops the
+  agent and closes the tool bridge at once, instead of leaving them until the next request or the idle timeout.
+- `claude`, `kiro` (persistent sessions): when an agent exits, the processes it started (Claude Code under `claude-agent-acp`,
+  for example) get SIGTERM, then SIGKILL after a second. Before, they were left running if the agent exited first.
+- One-shot requests and model discovery run the agent in its own process group, as persistent sessions do, and stop the whole
+  group when they end. One-shot requests are every request of an agent without persistent sessions, and for `claude` and
+  `kiro` the tool-less, side and subagent requests and those over the live-session limit. Before, only the agent was stopped:
+  for `claude`, Claude Code and the MCP servers it started kept running after each of these requests and each model
+  discovery. A process that holds the agent's output no longer keeps the request open either. As on the persistent path,
+  one-shot agents and what they run no longer have OMP's terminal.
+- An `agents[]` entry with a preset's id (`claude`, `kiro`, ...) now starts from the preset even without `auto.<id>`, as the
+  README describes. Before, `{ "id": "claude", "env": {...} }` alone was rejected for lacking `command`, and with `command` it
+  lost the preset's name, metadata provider and persistent sessions.
+- `claude`, `kiro` (persistent sessions): choosing the bare model (`claude`, `kiro`) after an explicit one switches the session
+  back to the model it started with. Before, it stayed on the explicit model.
+- Persistent sessions: a `stderr` record in the session log keeps at most 4,000 characters of its line, with `truncatedChars`
+  counting the rest, and logging stops with one `stderr-truncated` record once the log holds 1 MiB of stderr per agent process.
+  Before, one long line without a newline was held in memory whole, and a noisy agent could fill the log.
+- `kiro`: a `KIRO_HOME` in the entry's `env` that Kiro would ignore (relative, a filesystem root, the home directory or one
+  containing it) is rejected when the configuration is read. Before, Kiro silently used `~/.kiro` while the plugin wrote its
+  agent file to the configured path. The value is trimmed and resolved once, and Kiro gets that same path. A failed mode lock
+  names the agent file in the plugin's Kiro home instead of `~/.kiro/agents/omp-acp-provider.json`.
+
 ## 0.3.1 - 2026-12-12
 
 ### Removed

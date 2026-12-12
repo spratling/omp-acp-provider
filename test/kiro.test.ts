@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { kiroHomeDirectory } from "../src/config";
+import { kiroHomeDirectory, kiroHomeRejection } from "../src/config";
 import { agentEnvironment } from "../src/agent-process";
 import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, lockKiroMode, ModeLockError, removeLegacyKiroAgentFile, resetLegacyCheck } from "../src/kiro";
 
@@ -63,7 +63,7 @@ describe("the Kiro mode lock", () => {
     let error: unknown;
     try {
       await lockKiroMode(options, async (configId, value) => { sets.push(`${configId}=${value}`); return setMode() as never; },
-        (event, data) => events.push([event, data]));
+        (event, data) => events.push([event, data]), "/kiro-home/agents/omp-acp-provider.json");
     } catch (caught) { error = caught; }
     return { events, sets, error };
   };
@@ -86,6 +86,7 @@ describe("the Kiro mode lock", () => {
     const { events, error } = await run(offered("vibe", "omp-acp-provider"), readback("vibe"));
     expect(error).toBeInstanceOf(ModeLockError);
     expect((error as ModeLockError).readback).toBe("vibe");
+    expect((error as ModeLockError).message).toEndWith("Check /kiro-home/agents/omp-acp-provider.json.");
     expect(events).toEqual([["mode-not-locked", { modes: ["vibe", "omp-acp-provider"], readback: "vibe" }]]);
   });
 
@@ -196,6 +197,41 @@ describe("the plugin's Kiro home", () => {
     const pinned = { env: { KIRO_HOME: "/mine" }, capabilities: { kiroAgentMode: true } } as never;
     expect(agentEnvironment(pinned, { PI_CODING_AGENT_DIR: "/omp" }).KIRO_HOME).toBe("/mine");
     expect(agentEnvironment({ env: {} } as never, { KIRO_HOME: "/shell" }).KIRO_HOME).toBe("/shell");
+  });
+
+  test("a configured KIRO_HOME is trimmed and resolved, and Kiro gets that same path", () => {
+    expect(kiroHomeDirectory({ env: { KIRO_HOME: " /a/b/../c " } })).toBe("/a/c");
+    const raw = { env: { KIRO_HOME: " /a/b/../c " }, capabilities: { kiroAgentMode: true } } as never;
+    expect(agentEnvironment(raw, {}).KIRO_HOME).toBe("/a/c");
+  });
+
+  test("KIRO_HOME values are rejected by Kiro's rules", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kiro-home-rules-"));
+    try {
+      const home = join(dir, "users", "me");
+      mkdirSync(home, { recursive: true });
+      const linkToHome = join(dir, "link-to-home");
+      symlinkSync(home, linkToHome);
+      const linkedHome = join(dir, "linked-home");
+      symlinkSync(home, linkedHome);
+      expect(kiroHomeRejection("kiro-home", home)).toBe("relative");
+      expect(kiroHomeRejection("~/kiro", home)).toBe("relative");
+      expect(kiroHomeRejection("/", home)).toBe("root");
+      expect(kiroHomeRejection(home, home)).toBe("contains-home");
+      expect(kiroHomeRejection(join(dir, "users"), home)).toBe("contains-home");
+      expect(kiroHomeRejection(linkToHome, home)).toBe("contains-home");
+      // The home, reached through a linked parent.
+      symlinkSync(join(dir, "users"), join(dir, "link-to-users"));
+      expect(kiroHomeRejection(join(dir, "link-to-users", "me"), home)).toBe("contains-home");
+      // The home's symlinks are resolved too.
+      expect(kiroHomeRejection(home, linkedHome)).toBe("contains-home");
+      // A home that doesn't exist yet, under a linked parent: only walking up to the existing parent resolves it.
+      expect(kiroHomeRejection(join(dir, "users"), join(dir, "link-to-users", "ghost"))).toBe("contains-home");
+      expect(kiroHomeRejection(join(home, ".omp", "kiro-home"), home)).toBeUndefined();
+      // A missing directory is resolved through its existing ancestors: here inside the home, so accepted.
+      expect(kiroHomeRejection(join(linkToHome, "missing", "kiro"), home)).toBeUndefined();
+      expect(kiroHomeRejection(join(dir, "elsewhere"), home)).toBeUndefined();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("an earlier version's agent file in ~/.kiro/agents is removed once, only if the plugin manages it", () => {

@@ -30,7 +30,10 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-type ScriptOptions = { prompts: { actions: unknown[] }[]; refuseConcurrentPrompt?: boolean; ignoreCancel?: boolean; failUntil?: unknown };
+type ScriptOptions = {
+  prompts: { actions: unknown[] }[]; refuseConcurrentPrompt?: boolean; ignoreCancel?: boolean; failUntil?: unknown;
+  hang?: { method: string; configId?: string; skip?: number }; failMethod?: string;
+};
 
 function setup(script: ScriptOptions, hostOptions: Partial<SessionHostOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "omp-acp-host-"));
@@ -86,6 +89,44 @@ function toolCallOf(message: AssistantMessage): { id: string; name: string; argu
   const call = message.content.find(part => part.type === "toolCall");
   if (!call || call.type !== "toolCall") throw new Error(`no tool call in ${JSON.stringify(message.content)}`);
   return call;
+}
+
+type Env = ReturnType<typeof setup>;
+
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+/** Waits until the fake agent has received `method` `count` times; returns the pid of the process that got the last. */
+async function receivedBy(env: Env, method: string, count = 1): Promise<number> {
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const found = env.records().filter(entry => entry.dir === "in" && entry.message.method === method);
+    if (found.length >= count) return found[count - 1]!.pid as number;
+    await Bun.sleep(10);
+  }
+  throw new Error(`the fake agent never received ${method}`);
+}
+
+/** The process is gone and no agent group is tracked, allowing a moment for the exit to arrive. */
+async function expectGone(pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 100 && (alive(pid) || liveAgentGroups().size > 0); attempt++) await Bun.sleep(20);
+  expect(alive(pid)).toBe(false);
+  expect(liveAgentGroups().size).toBe(0);
+}
+
+/** The bridge URL the fake agent was given in `session/new`, in Claude's `_meta` or Kiro's `mcpServers`. */
+function bridgeUrl(env: Env): string {
+  const params = env.received("session/new")[0]!.params;
+  return params._meta?.claudeCode?.options?.mcpServers?.["omp-native-tools"]?.url ?? params.mcpServers[0].url;
+}
+
+/** Right after a failed start: no process, no tracked group, and the bridge no longer accepts connections. */
+async function expectTornDownNow(env: Env, host: SessionHost): Promise<void> {
+  expect(host.pid).toBeUndefined();
+  expect(alive(await receivedBy(env, "initialize"))).toBe(false);
+  expect(liveAgentGroups().size).toBe(0);
+  const reached = await fetch(bridgeUrl(env), { method: "POST" }).then(() => true, () => false);
+  expect(reached).toBe(false);
 }
 
 function promptText(prompt: { params: { prompt: { type: string; text?: string }[] } }): string {
@@ -329,16 +370,16 @@ describe("SessionHost", () => {
     const env = setup({ prompts: [
       { actions: [{ wait: true }] },
       { actions: [{ call: { name: "read", arguments: {} } }] },
-    ] }, { streamIdleTimeoutMs: 200 });
+    ] }, { streamIdleTimeoutMs: 1000 }); // The watchdog also times the agent's start.
     const host = env.makeHost();
     const stalled = await request(host, [user("a")]);
-    expect(stalled.message.errorMessage).toBe(stallError(200));
+    expect(stalled.message.errorMessage).toBe(stallError(1000));
     expect(stalled.result).toMatchObject({ kind: "failed", aborted: false });
     expect(env.records().some(entry => entry.event === "cancel")).toBe(true);
     expect(env.logEvents().some(entry => entry.event === "stream-stalled")).toBe(true);
     const held = await request(host, [user("b")]);
     expect(held.message.stopReason).toBe("toolUse");
-    await Bun.sleep(400);
+    await Bun.sleep(1200);
     expect(host.callHeld).toBe(true);
     expect(env.logEvents().filter(entry => entry.event === "stream-stalled")).toHaveLength(1);
   });
@@ -405,6 +446,143 @@ describe("SessionHost", () => {
     await Bun.sleep(150);
     expect(() => process.kill(pid, 0)).toThrow();
   });
+});
+
+describe("SessionHost model selection", () => {
+  const modelSets = (env: Env) => env.received("session/set_config_option")
+    .filter(message => message.params.configId === "model").map(message => message.params.value);
+
+  test("the bare model after an explicit one restores the model the session started with", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }, { actions: [{ text: "three" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")], { modelId: "claude/sonnet" });
+    expect(first.text).toBe("one");
+    const second = await request(host, [user("a"), first.message, user("b")], { modelId: "claude" });
+    expect(second.text).toBe("two");
+    // `opus` is the fake agent's starting value for the model option.
+    expect(modelSets(env)).toEqual(["sonnet", "opus"]);
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+    expect(env.logEvents().filter(entry => entry.event === "model-set").at(-1)).toMatchObject({ model: "opus", restored: true });
+    const third = await request(host, [user("a"), first.message, user("b"), second.message, user("c")], { modelId: "claude" });
+    expect(third.text).toBe("three");
+    expect(modelSets(env)).toEqual(["sonnet", "opus"]);
+  });
+});
+
+describe("SessionHost startup cancellation", () => {
+  test("a request aborted before it starts starts no agent", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "never" }] }] });
+    const host = env.makeHost();
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await request(host, [user("go")], { signal: controller.signal });
+    expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+    expect(env.received("initialize")).toHaveLength(0);
+    expect(liveAgentGroups().size).toBe(0);
+  });
+
+  for (const method of ["initialize", "session/new"]) {
+    test(`an abort while ${method} goes unanswered stops the agent; the next request starts a new one`, async () => {
+      const env = setup({ prompts: [{ actions: [{ text: "hello" }] }], hang: { method } });
+      const host = env.makeHost();
+      const controller = new AbortController();
+      const pending = request(host, [user("go")], { signal: controller.signal });
+      const pid = await receivedBy(env, method);
+      controller.abort();
+      const aborted = await pending;
+      expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+      expect(env.received("session/prompt")).toHaveLength(0);
+      await expectGone(pid);
+      const next = await request(host, [user("go")]);
+      expect(next.text).toBe("hello");
+      expect(env.received("initialize")).toHaveLength(2);
+    });
+  }
+
+  test("closing the host while initialize goes unanswered stops the agent", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "never" }] }], hang: { method: "initialize" } });
+    const host = env.makeHost();
+    const pending = request(host, [user("go")]);
+    const pid = await receivedBy(env, "initialize");
+    host.close();
+    const closed = await pending;
+    expect(closed.result.kind).toBe("failed");
+    expect(closed.message.errorMessage).toBe(CLOSED_ERROR);
+    expect(env.received("session/prompt")).toHaveLength(0);
+    await expectGone(pid);
+  });
+
+  test("the watchdog ends a request whose initialize goes unanswered", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "never" }] }], hang: { method: "initialize" } }, { streamIdleTimeoutMs: 1000 });
+    const host = env.makeHost();
+    const stalled = await request(host, [user("go")]);
+    expect(stalled.message.errorMessage).toBe(stallError(1000));
+    expect(stalled.result).toMatchObject({ kind: "failed", aborted: false });
+    expect(env.received("session/prompt")).toHaveLength(0);
+    await expectGone(await receivedBy(env, "initialize"));
+  });
+
+  test("an abort while the resume path's model selection goes unanswered sends no prompt and stops the agent", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "first" }] }, { actions: [{ text: "never" }] }],
+      hang: { method: "session/set_config_option", configId: "model" } });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")], { modelId: "claude" });
+    expect(first.text).toBe("first");
+    const controller = new AbortController();
+    const pending = request(host, [user("a"), first.message, user("b")], { modelId: "claude/sonnet", signal: controller.signal });
+    const pid = await receivedBy(env, "session/set_config_option");
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+    expect(env.received("initialize")).toHaveLength(1);
+    expect(env.received("session/prompt")).toHaveLength(1);
+    await expectGone(pid);
+  });
+
+  test("the watchdog ends a request whose resume-path model selection goes unanswered", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "first" }] }, { actions: [{ text: "never" }] }],
+      hang: { method: "session/set_config_option", configId: "model" } }, { streamIdleTimeoutMs: 1000 });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")], { modelId: "claude" });
+    expect(first.text).toBe("first");
+    const stalled = await request(host, [user("a"), first.message, user("b")], { modelId: "claude/sonnet" });
+    expect(stalled.message.errorMessage).toBe(stallError(1000));
+    expect(env.plans()).toEqual(["no-session", "resume"]);
+    expect(env.received("initialize")).toHaveLength(1);
+    expect(env.received("session/prompt")).toHaveLength(1);
+    await expectGone(await receivedBy(env, "session/set_config_option"));
+  });
+
+  test("an abort while a reseed waits for the old agent to exit starts no new agent", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "first" }] }, { actions: [{ text: "never" }] }] });
+    const host = env.makeHost();
+    const first = await request(host, [user("a")]);
+    const controller = new AbortController();
+    // The changed system prompt reseeds; `step` is then waiting for the old agent to exit.
+    const pending = request(host, [user("a"), first.message, user("b")], { systemPrompt: "other rules", signal: controller.signal });
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+    expect(env.plans()).toEqual(["no-session", "system-changed"]);
+    expect(env.received("session/new")).toHaveLength(1);
+    expect(env.received("session/prompt")).toHaveLength(1);
+    await expectGone(await receivedBy(env, "initialize"));
+  });
+
+  for (const [label, failMethod, modelId] of [
+    ["session/new", "session/new", undefined],
+    ["model selection", "session/set_config_option", "claude/sonnet"],
+  ] as const) {
+    test(`a start that fails at ${label} stops the agent and closes the bridge at once`, async () => {
+      const env = setup({ prompts: [{ actions: [{ text: "never" }] }], failMethod });
+      const host = env.makeHost();
+      const failed = await request(host, [user("a")], modelId ? { modelId } : {});
+      expect(failed.result).toMatchObject({ kind: "failed", aborted: false });
+      expect(env.received("session/prompt")).toHaveLength(0);
+      await expectTornDownNow(env, host);
+    });
+  }
 });
 
 describe("hostFor", () => {
@@ -577,11 +755,51 @@ describe("SessionHost with Kiro's profile", () => {
 
   test("a session that can't be locked fails before any prompt", async () => {
     const env = setupKiro({ modes: ["vibe"], prompts: [{ actions: [{ text: "never" }] }] });
-    const failed = await kiroRequest(env.makeHost(), [user("a")]);
+    const host = env.makeHost();
+    const failed = await kiroRequest(host, [user("a")]);
     expect(failed.result.kind).toBe("failed");
     expect(failed.message.errorMessage).toContain("could not run this session in the agent omp-acp-provider");
     expect(env.received("session/prompt")).toHaveLength(0);
     expect(env.logEvents().some(entry => entry.event === "mode-not-locked")).toBe(true);
+    expect(failed.message.errorMessage).toEndWith(`Check ${join(env.dir, "acp-provider", "kiro-home", "agents", "omp-acp-provider.json")}.`);
+    await expectTornDownNow(env, host);
+  });
+
+  test("the bare model after an explicit one restores Kiro's starting model", async () => {
+    const env = setupKiro({ prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("a")]);
+    expect(first.text).toBe("one");
+    const second = await request(host, [user("a"), first.message, user("b")], { modelId: "kiro" });
+    expect(second.text).toBe("two");
+    expect(env.received("session/set_config_option").map(message => [message.params.configId, message.params.value]))
+      .toEqual([["mode", "omp-acp-provider"], ["model", "sonnet"], ["model", "opus"]]);
+  });
+
+  test("an abort while the mode lock goes unanswered stops the agent and sends no prompt", async () => {
+    const env = setupKiro({ prompts: [{ actions: [{ text: "never" }] }], hang: { method: "session/set_config_option", configId: "mode" } });
+    const host = env.makeHost();
+    const controller = new AbortController();
+    const pending = kiroRequest(host, [user("a")], { signal: controller.signal });
+    const pid = await receivedBy(env, "session/set_config_option");
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted.result).toMatchObject({ kind: "failed", aborted: true });
+    expect(env.received("session/prompt")).toHaveLength(0);
+    await expectGone(pid);
+  });
+
+  test("the watchdog ends a reseed from a held call whose initialize goes unanswered", async () => {
+    const env = setupKiro({ prompts: [{ actions: [{ call: { name: "bash", arguments: { command: "make" } } }] }],
+      hang: { method: "initialize", skip: 1 } }, { streamIdleTimeoutMs: 1000 });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("build")]);
+    const call = toolCallOf(first.message);
+    const stalled = await kiroRequest(host, [user("build"), first.message, toolResult(call, "build output"), user("use -j4")]);
+    expect(stalled.message.errorMessage).toBe(stallError(1000));
+    expect(env.plans()).toEqual(["no-session", "input-during-hold"]);
+    expect(env.received("session/prompt")).toHaveLength(1);
+    await expectGone(await receivedBy(env, "initialize", 2));
   });
 
   test("CUJ 5: a Kiro usage-limit error on a held call's run keeps data.errorType and clears the ledger", async () => {

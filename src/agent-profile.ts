@@ -30,6 +30,7 @@ export type AgentProfile = {
   }): Omit<acp.NewSessionRequest, "cwd">;
   /** Runs after `session/new`, before the model is set; throws to fail the request (the mode lock). */
   afterSessionCreated(input: {
+    agent: AgentConfig;
     connection: acp.ClientConnection["agent"];
     sessionId: string;
     newSession: acp.NewSessionResponse;
