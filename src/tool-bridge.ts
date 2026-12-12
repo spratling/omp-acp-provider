@@ -296,6 +296,8 @@ export type HoldToolBridgeOptions = {
 export type HoldToolBridge = {
   /** The entry for `_meta.claudeCode.options.mcpServers["omp-native-tools"]`. */
   mcpServerForHold(): { type: "http"; url: string; headers: Record<string, string> };
+  /** The same server as an ACP `session/new` `mcpServers` entry, the list form Kiro reads. */
+  mcpServerForAcp(): acp.McpServer;
   /** Calls that are still open, in arrival order. */
   openCalls(): HeldCall[];
   /** Fails every open call with `message`. */
@@ -505,6 +507,10 @@ export async function createHoldToolBridge(tools: OmpTool[], options: HoldToolBr
   };
   return {
     mcpServerForHold: () => ({ type: "http", url: `${bridgeOrigin}/mcp`, headers: { Authorization: `Bearer ${token}` } }),
+    mcpServerForAcp: () => ({
+      type: "http", name: "omp-native-tools", url: `${bridgeOrigin}/mcp`,
+      headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+    }),
     openCalls: () => [...calls],
     failAll,
     close: async () => {

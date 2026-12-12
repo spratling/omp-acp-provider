@@ -450,3 +450,179 @@ describe("hostFor", () => {
     expect(hostFor("d", "claude", {}, create)).toEqual({ host: undefined, reason: "host-cap-full" });
   });
 });
+
+describe("SessionHost with Kiro's profile", () => {
+  const MODES = ["vibe", "omp-acp-provider"];
+  const previousHome = process.env.HOME;
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+
+  /** A host for an agent configured as Kiro, with HOME in the test directory for the Kiro agent file. */
+  function setupKiro(script: ScriptOptions & Record<string, unknown>, hostOptions: Partial<SessionHostOptions> = {}) {
+    const env = setup({ modes: MODES, kiroCancelOnSecondPrompt: true, ...script } as ScriptOptions, hostOptions);
+    process.env.HOME = env.dir;
+    Object.assign(env.agent, {
+      id: "kiro", name: "Kiro CLI",
+      capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true },
+    });
+    const reseeds: [string, number | undefined][] = [];
+    const makeHost = (overrides: Partial<SessionHostOptions> = {}) =>
+      env.makeHost({ onReseed: (reason, percent) => reseeds.push([reason, percent]), ...overrides });
+    return { ...env, makeHost, reseeds };
+  }
+  const kiroRequest = (host: SessionHost, messages: Message[], options: Parameters<typeof request>[2] = {}) =>
+    request(host, messages, { modelId: "kiro/sonnet", ...options });
+  const bridgedNotices = (name: string) => [
+    // Kiro loads a deferred MCP tool first, then calls it (check K9).
+    { toolNotice: { title: "Tool Load", kiro: { rawInputId: `tool::omp-native-tools::${name}` } } },
+    { toolNotice: { title: `@omp-native-tools/${name}`, kiro: { serverName: "omp-native-tools" } } },
+  ];
+
+  test("CUJ 1: three requests across two held calls send one session/prompt to a locked session", async () => {
+    const env = setupKiro({ prompts: [{ actions: [
+      ...bridgedNotices("read"), { call: { name: "read", arguments: { path: "1" } }, echo: true },
+      ...bridgedNotices("bash"), { call: { name: "bash", arguments: { command: "ls" } }, echo: true },
+      { text: " done" },
+    ] }] });
+    const host = env.makeHost();
+    const history: Message[] = [user("look around")];
+    const first = await kiroRequest(host, history);
+    const firstCall = toolCallOf(first.message);
+    history.push(first.message, toolResult(firstCall, "file 1"));
+    const second = await kiroRequest(host, history);
+    const secondCall = toolCallOf(second.message);
+    history.push(second.message, toolResult(secondCall, "a b c"));
+    const third = await kiroRequest(host, history);
+    expect(third.text).toBe("result: a b c done");
+    expect(env.received("session/prompt")).toHaveLength(1);
+    expect(env.plans()).toEqual(["no-session", "resume", "resume"]);
+    expect(env.logEvents().some(entry => entry.event === "builtin-tool-seen")).toBe(false);
+
+    const [sessionNew] = env.received("session/new");
+    expect(sessionNew.params._meta).toBeUndefined();
+    expect(sessionNew.params.mcpServers).toEqual([{
+      type: "http", name: "omp-native-tools", url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/),
+      headers: [{ name: "Authorization", value: expect.stringMatching(/^Bearer /) }],
+    }]);
+    expect(env.received("session/set_config_option").map(message => [message.params.configId, message.params.value]))
+      .toEqual([["mode", "omp-acp-provider"], ["model", "sonnet"]]);
+    const seed = env.received("session/prompt")[0].params.prompt as { type: string; text: string }[];
+    expect(seed[0]!.text).toStartWith("Instructions from the application you are running inside (OMP, a coding-agent host):\n\n");
+    expect(seed[0]!.text).toContain("system rules");
+    expect(promptText(env.received("session/prompt")[0])).toContain("look around");
+    expect(env.logEvents().some(entry => entry.event === "kiro-agent-file")).toBe(true);
+  });
+
+  test("a bridged call recognized by _meta.kiro.serverName alone logs nothing; a built-in one is logged", async () => {
+    const env = setupKiro({ prompts: [{ actions: [
+      { toolNotice: { title: "Running a tool", kiro: { serverName: "omp-native-tools" } } },
+      { toolNotice: { title: "shell", kiro: {} } },
+      { text: "ok" },
+    ] }] });
+    await kiroRequest(env.makeHost(), [user("a")]);
+    expect(env.logEvents().filter(entry => entry.event === "builtin-tool-seen").map(entry => entry.toolName)).toEqual(["shell"]);
+  });
+
+  test("CUJ 2: a tool result with new input reseeds with input-during-hold and reports the last context percentage", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ sessionInfo: { percent: 41.6 } }, { call: { name: "bash", arguments: { command: "make" } } }] },
+      { actions: [{ text: "replayed" }] },
+    ] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("build")]);
+    const call = toolCallOf(first.message);
+    const second = await kiroRequest(host, [user("build"), first.message, toolResult(call, "build output"), user("use -j4")]);
+    expect(second.text).toBe("replayed");
+    expect(env.plans()).toEqual(["no-session", "input-during-hold"]);
+    expect(env.reseeds).toEqual([["no-session", undefined], ["input-during-hold", 41.6]]);
+    expect(env.records().some(entry => entry.event === "cancelledBySecondPrompt")).toBe(false);
+    const replay = promptText(env.received("session/prompt")[1]);
+    expect(replay).toContain("build output");
+    expect(replay).toContain("use -j4");
+    expect(env.received("session/new")).toHaveLength(2);
+  });
+
+  test("CUJ 2: with queued siblings, and with no context percentage yet, the reseed reports none", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ calls: [{ name: "read", arguments: { path: "1" } }, { name: "read", arguments: { path: "2" } }] }] },
+      { actions: [{ text: "replayed" }] },
+    ] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("read both")]);
+    const call = toolCallOf(first.message);
+    await Bun.sleep(200);
+    await kiroRequest(host, [user("read both"), first.message, toolResult(call, "one"), user("stop")]);
+    expect(env.reseeds.at(-1)).toEqual(["input-during-hold", undefined]);
+  });
+
+  test("CUJ 2, Claude's profile: the same request still hands over with a second session/prompt", async () => {
+    const reseeds: string[] = [];
+    const env = setup({ prompts: [
+      { actions: [{ call: { name: "read", arguments: {} } }] },
+      { actions: [{ text: "saw the input" }] },
+    ] });
+    const host = env.makeHost({ onReseed: reason => reseeds.push(reason) });
+    const first = await request(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    await request(host, [user("a"), first.message, toolResult(call, "x"), user("also this")]);
+    expect(env.received("session/prompt")).toHaveLength(2);
+    expect(reseeds).toEqual(["no-session"]);
+  });
+
+  test("a session that can't be locked fails before any prompt", async () => {
+    const env = setupKiro({ modes: ["vibe"], prompts: [{ actions: [{ text: "never" }] }] });
+    const failed = await kiroRequest(env.makeHost(), [user("a")]);
+    expect(failed.result.kind).toBe("failed");
+    expect(failed.message.errorMessage).toContain("could not run this session in the agent omp-acp-provider");
+    expect(env.received("session/prompt")).toHaveLength(0);
+    expect(env.logEvents().some(entry => entry.event === "mode-not-locked")).toBe(true);
+  });
+
+  test("CUJ 5: a Kiro usage-limit error on a held call's run keeps data.errorType and clears the ledger", async () => {
+    const env = setupKiro({ prompts: [{ actions: [
+      { call: { name: "read", arguments: {} } },
+      { error: { code: -32000, message: "You've reached your monthly usage limit.", data: { errorType: "UsageLimitReachedError" } } },
+    ] }] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    const second = await kiroRequest(host, [user("a"), first.message, toolResult(call, "x")]);
+    expect(second.result.kind).toBe("failed");
+    const error = (second.result as { error: unknown }).error as { data?: { errorType?: string } };
+    expect(error.data?.errorType).toBe("UsageLimitReachedError");
+    expect(host.ledger.ledger).toBeUndefined();
+  });
+
+  test("a hold expiry reseeds as for Claude", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ call: { name: "bash", arguments: { command: "make" } } }] },
+      { actions: [{ text: "continued after replay" }] },
+    ] }, { holdLimitMs: 150 });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("build")]);
+    const call = toolCallOf(first.message);
+    await Bun.sleep(400);
+    expect(host.state).toBe("dead");
+    const second = await kiroRequest(host, [user("build"), first.message, toolResult(call, "build finished")]);
+    expect(second.text).toBe("continued after replay");
+    expect(env.plans()).toEqual(["no-session", "process-died"]);
+    expect(env.logEvents().some(entry => entry.event === "hold-expired")).toBe(true);
+  });
+
+  test("a dropped held call closes the session, and the next request reseeds", async () => {
+    const env = setupKiro({ prompts: [
+      { actions: [{ dropCall: { name: "read", arguments: {} } }, { wait: true }] },
+      { actions: [{ text: "after the drop" }] },
+    ] });
+    const host = env.makeHost();
+    const first = await kiroRequest(host, [user("a")]);
+    const call = toolCallOf(first.message);
+    await Bun.sleep(300);
+    expect(env.logEvents().some(entry => entry.event === "held-call-dropped")).toBe(true);
+    expect(host.state).toBe("dead");
+    const second = await kiroRequest(host, [user("a"), first.message, toolResult(call, "x")]);
+    expect(second.text).toBe("after the drop");
+  });
+});

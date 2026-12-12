@@ -157,6 +157,8 @@ export type AgentProcess = {
   readonly pid: number | undefined;
   readonly connection: acp.ClientConnection;
   readonly agentCapabilities: acp.InitializeResponse["agentCapabilities"];
+  /** The agent's name and version from `initialize`, when it sends them. */
+  readonly agentInfo: acp.InitializeResponse["agentInfo"];
   /** Resolves when the process has exited. */
   readonly exited: Promise<{ code: number | null; signal: string | null }>;
   /** Whether the process has exited. */
@@ -271,6 +273,7 @@ export async function startAgent(agent: AgentConfig, cwd: string, options: Start
       pid: child.pid,
       connection,
       agentCapabilities: initialized.agentCapabilities ?? {},
+      agentInfo: initialized.agentInfo ?? null,
       exited,
       get hasExited() { return hasExited; },
       stderrTail: () => stderrTail,

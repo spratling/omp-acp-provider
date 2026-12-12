@@ -4,6 +4,7 @@ import { BRIDGE_TOOL_TITLE_PREFIX } from "./agent-process";
 import type { AgentConfig } from "./config";
 import { replayBlocks, type PromptBlock } from "./prompt-render";
 import type { SessionLog } from "./session-log";
+import { kiroProfile } from "./kiro";
 import type { HoldToolBridge } from "./tool-bridge";
 
 /** Kiro's context percentage as the host keeps it between updates. */
@@ -17,6 +18,8 @@ type ToolCallUpdate = acp.ToolCall | acp.ToolCallUpdate;
  * `plans/kiro-persistent-sessions-design.md`.
  */
 export type AgentProfile = {
+  /** Runs before the agent process starts, on every reseed. */
+  prepare?(log: SessionLog): void;
   /** Fields of `session/new` beyond `cwd`. */
   sessionParams(input: {
     bridge: HoldToolBridge;
@@ -87,7 +90,7 @@ export const claudeProfile: AgentProfile = {
   inputDuringHold: "prompt",
 };
 
-/** The profile for an agent on the persistent path. Only Claude runs there until Kiro's profile lands. */
-export function profileFor(_agent: AgentConfig): AgentProfile {
-  return claudeProfile;
+/** The profile for an agent on the persistent path: Kiro's for agents with `kiroAgentMode`, otherwise Claude's. */
+export function profileFor(agent: AgentConfig): AgentProfile {
+  return agent.capabilities?.kiroAgentMode ? kiroProfile : claudeProfile;
 }
