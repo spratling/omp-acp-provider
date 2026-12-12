@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import type { AgentConfig } from "./config";
+import { kiroHomeDirectory, type AgentConfig } from "./config";
 import type { SessionLog } from "./session-log";
 
 export function hasExplicitSystemPrompt(args: string[]): boolean {
@@ -50,7 +50,11 @@ export function allowPermissionRequest(options: acp.RequestPermissionRequest["op
 export function agentEnvironment(agent: AgentConfig, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const inherited = { ...env };
   for (const name of agent.unsetEnv ?? []) delete inherited[name];
-  return { ...inherited, ...agent.env };
+  return {
+    ...inherited,
+    ...(agent.capabilities?.kiroAgentMode ? { KIRO_HOME: kiroHomeDirectory(agent, env) } : {}),
+    ...agent.env,
+  };
 }
 
 /** The wrapper `withAcp` throws: `cause` is the original error, `stderrTail` the agent's last stderr. */

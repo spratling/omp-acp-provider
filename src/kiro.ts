@@ -1,11 +1,13 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { classifyMessage } from "@oh-my-pi/pi-ai/error";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentProfile } from "./agent-profile";
 import { BRIDGE_SERVER_NAME, KIRO_BRIDGE_TITLE_PREFIX } from "./agent-process";
+import { kiroHomeDirectory, type AgentConfig } from "./config";
 import { LEARNED_WINDOW_SHARE } from "./kiro-context";
+import type { SessionLog } from "./session-log";
 import { replayBlocks } from "./prompt-render";
 
 /**
@@ -36,15 +38,61 @@ export function kiroAgentDefinition(): Record<string, unknown> {
   };
 }
 
-export function kiroAgentsDirectory(home = process.env.HOME || homedir()): string {
-  return join(home, ".kiro", "agents");
+/** Where the plugin's Kiro agent file goes: the `agents` folder of the plugin's Kiro home. */
+export function kiroAgentsDirectory(agent: Pick<AgentConfig, "env">): string {
+  return join(kiroHomeDirectory(agent), "agents");
+}
+
+/** Where earlier versions wrote the agent file: the user's own Kiro home. */
+function legacyKiroAgentPath(home = process.env.HOME || homedir()): string {
+  return join(home, ".kiro", "agents", `${KIRO_AGENT_NAME}.json`);
+}
+
+let legacyChecked = false;
+
+/**
+ * Removes, once per process, the agent file earlier versions wrote to `~/.kiro/agents`, and Kiro's `.bak` copy of it,
+ * so it no longer shows in the user's interactive Kiro. Only a file whose description says the plugin manages it is
+ * removed. Returns the paths removed.
+ */
+export function removeLegacyKiroAgentFile(path = legacyKiroAgentPath()): string[] {
+  if (legacyChecked) return [];
+  legacyChecked = true;
+  const removed: string[] = [];
+  for (const candidate of [path, `${path}.bak`]) {
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { name?: unknown; description?: unknown };
+      if (parsed.name !== KIRO_AGENT_NAME || typeof parsed.description !== "string"
+        || !parsed.description.startsWith("Managed by the omp-acp-provider OMP plugin")) continue;
+      rmSync(candidate);
+      removed.push(candidate);
+    } catch { /* missing or not ours */ }
+  }
+  return removed;
+}
+
+/** Resets the once-per-process check, for tests. */
+export function resetLegacyCheck(): void {
+  legacyChecked = false;
+}
+
+/** Prepares the plugin's Kiro home for a session: the agent file, and the removal of an earlier version's file. */
+export function prepareKiroHome(agent: Pick<AgentConfig, "env">, log: SessionLog): void {
+  try {
+    if (ensureKiroAgentFile(kiroAgentsDirectory(agent)).written) log.write("kiro-agent-file", { written: true });
+  } catch (error) {
+    // The mode lock fails the request if the agent is missing.
+    log.write("kiro-agent-file-failed", { error: error instanceof Error ? error.message : String(error) });
+  }
+  const removed = removeLegacyKiroAgentFile();
+  if (removed.length > 0) log.write("kiro-legacy-agent-removed", { paths: removed });
 }
 
 /**
  * Makes sure the Kiro agent file holds the plugin's fields. Writes only when one differs or the file is
  * missing or unreadable, through a temporary file and a rename. Returns whether it wrote.
  */
-export function ensureKiroAgentFile(directory = kiroAgentsDirectory()): { written: boolean } {
+export function ensureKiroAgentFile(directory: string): { written: boolean } {
   const path = join(directory, `${KIRO_AGENT_NAME}.json`);
   const wanted = kiroAgentDefinition();
   let current: Record<string, unknown> | undefined;
@@ -244,14 +292,7 @@ type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kir
  * during a held call, because a second `session/prompt` cancels Kiro's run (decision D1).
  */
 export const kiroProfile: AgentProfile = {
-  prepare: log => {
-    try {
-      if (ensureKiroAgentFile().written) log.write("kiro-agent-file", { written: true });
-    } catch (error) {
-      // The mode lock fails the request if the agent is missing.
-      log.write("kiro-agent-file-failed", { error: error instanceof Error ? error.message : String(error) });
-    }
-  },
+  prepare: ({ agent, log }) => prepareKiroHome(agent, log),
   sessionParams: ({ bridge }) => ({ mcpServers: [bridge.mcpServerForAcp()] }),
   afterSessionCreated: ({ connection, sessionId, newSession, log }) => lockKiroMode(
     newSession.configOptions,

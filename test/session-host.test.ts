@@ -454,15 +454,19 @@ describe("hostFor", () => {
 describe("SessionHost with Kiro's profile", () => {
   const MODES = ["vibe", "omp-acp-provider"];
   const previousHome = process.env.HOME;
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   afterEach(() => {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   });
 
   /** A host for an agent configured as Kiro, with HOME in the test directory for the Kiro agent file. */
   function setupKiro(script: ScriptOptions & Record<string, unknown>, hostOptions: Partial<SessionHostOptions> = {}) {
     const env = setup({ modes: MODES, kiroCancelOnSecondPrompt: true, ...script } as ScriptOptions, hostOptions);
     process.env.HOME = env.dir;
+    process.env.PI_CODING_AGENT_DIR = env.dir;
     Object.assign(env.agent, {
       id: "kiro", name: "Kiro CLI",
       capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true },

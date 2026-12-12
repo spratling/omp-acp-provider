@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 
 export type ModelMetadataOverride = {
@@ -150,6 +150,16 @@ export function readModelOverrides(value: unknown, label: string): Record<string
 /** OMP's agent directory: `PI_CODING_AGENT_DIR`, or `~/.omp/agent`. */
 export function agentDirectory(env: NodeJS.ProcessEnv = process.env): string {
   return resolve(env.PI_CODING_AGENT_DIR || `${homedir()}/.omp/agent`);
+}
+
+/**
+ * The Kiro home (`KIRO_HOME`) for the plugin's `kiro-cli` processes: the agent's own `env.KIRO_HOME` if set, otherwise
+ * a directory of the plugin's under OMP's agent directory. It replaces `~/.kiro`, so the user's skills, steering,
+ * custom agents and plugins stay out of OMP sessions, and OMP's sessions stay out of the user's. Kiro's login is
+ * stored elsewhere and is unaffected.
+ */
+export function kiroHomeDirectory(agent: Pick<AgentConfig, "env">, env: NodeJS.ProcessEnv = process.env): string {
+  return agent.env.KIRO_HOME?.trim() || join(agentDirectory(env), "acp-provider", "kiro-home");
 }
 
 export function nonNegativeInteger(value: unknown, fallback: number, label: string): number {

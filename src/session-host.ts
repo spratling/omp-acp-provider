@@ -322,7 +322,7 @@ export class SessionHost implements ProviderSessionState {
     const generation = this.#generation;
     const tools = [...(context.tools ?? [])];
     const systemPrompt = composeOmpSystemPrompt(context as Parameters<typeof composeOmpSystemPrompt>[0], true);
-    this.#profile.prepare?.(this.#options.log);
+    this.#profile.prepare?.({ agent: this.#options.agent, log: this.#options.log });
     this.#bridge = await createHoldToolBridge(tools, {
       onCall: call => this.#onCall(generation, call),
       onCallDropped: call => this.#onCallDropped(generation, call),

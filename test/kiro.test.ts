@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError } from "../src/kiro";
+import { kiroHomeDirectory } from "../src/config";
+import { agentEnvironment } from "../src/agent-process";
+import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, learnedKiroWindow, lockKiroMode, ModeLockError, removeLegacyKiroAgentFile, resetLegacyCheck } from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -203,5 +205,36 @@ describe("Kiro's credits", () => {
     expect(kiroSessionCredits(usage([{ usage: 3, unit: "minute" }]))).toBeUndefined();
     expect(kiroSessionCredits(usage([{ usage: 0.1, unit: "credit" }], "turn_completion"))).toBeUndefined();
     expect(kiroSessionCredits({ _meta: {} })).toBeUndefined();
+  });
+});
+
+describe("the plugin's Kiro home", () => {
+  test("defaults to a directory under OMP's agent directory; the agent's env.KIRO_HOME wins", () => {
+    expect(kiroHomeDirectory({ env: {} }, { PI_CODING_AGENT_DIR: "/omp" })).toBe("/omp/acp-provider/kiro-home");
+    expect(kiroHomeDirectory({ env: { KIRO_HOME: "/mine" } }, { PI_CODING_AGENT_DIR: "/omp" })).toBe("/mine");
+    const kiro = { env: {}, capabilities: { kiroAgentMode: true } } as never;
+    expect(agentEnvironment(kiro, { PI_CODING_AGENT_DIR: "/omp", KIRO_HOME: "/shell" }).KIRO_HOME).toBe("/omp/acp-provider/kiro-home");
+    const pinned = { env: { KIRO_HOME: "/mine" }, capabilities: { kiroAgentMode: true } } as never;
+    expect(agentEnvironment(pinned, { PI_CODING_AGENT_DIR: "/omp" }).KIRO_HOME).toBe("/mine");
+    expect(agentEnvironment({ env: {} } as never, { KIRO_HOME: "/shell" }).KIRO_HOME).toBe("/shell");
+  });
+
+  test("an earlier version's agent file in ~/.kiro/agents is removed once, only if the plugin manages it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kiro-legacy-"));
+    try {
+      const path = join(dir, "omp-acp-provider.json");
+      const managed = JSON.stringify(kiroAgentDefinition());
+      writeFileSync(path, managed);
+      writeFileSync(`${path}.bak`, managed);
+      resetLegacyCheck();
+      expect(removeLegacyKiroAgentFile(path)).toEqual([path, `${path}.bak`]);
+      expect(readdirSync(dir)).toEqual([]);
+      writeFileSync(path, managed);
+      expect(removeLegacyKiroAgentFile(path)).toEqual([]);
+      resetLegacyCheck();
+      writeFileSync(path, JSON.stringify({ name: "omp-acp-provider", description: "my own agent" }));
+      expect(removeLegacyKiroAgentFile(path)).toEqual([]);
+      expect(readdirSync(dir)).toEqual(["omp-acp-provider.json"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
