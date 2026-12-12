@@ -19,7 +19,7 @@ type ToolCallUpdate = acp.ToolCall | acp.ToolCallUpdate;
  */
 export type AgentProfile = {
   /** Runs before the agent process starts, on every reseed. */
-  prepare?(log: SessionLog): void;
+  prepare?(input: { agent: AgentConfig; log: SessionLog }): void;
   /** Fields of `session/new` beyond `cwd`. */
   sessionParams(input: {
     bridge: HoldToolBridge;

@@ -208,12 +208,18 @@ retry:
 ### Kiro as the fallback
 
 By default the `kiro` preset keeps one Kiro session open per OMP session (see "Kiro: persistent sessions"); with
-`persistentSession: false` every request starts `kiro-cli` and sends the whole conversation. Three things make Kiro safe as a
+`persistentSession: false` every request starts `kiro-cli` and sends the whole conversation. These things make Kiro safe as a
 fallback, on both paths:
 
-- **Only OMP's tools.** The plugin maintains a Kiro agent, `omp-acp-provider` (`~/.kiro/agents/omp-acp-provider.json`), whose
-  only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. It shows up in interactive Kiro's agent
-  list too, where it has no tools of its own; it isn't meant for interactive use. Kiro adds its own settings to the file
+- **Its own Kiro home.** The plugin runs `kiro-cli` with `KIRO_HOME` set to `~/.omp/agent/acp-provider/kiro-home`, in place of
+  `~/.kiro`. Your Kiro skills, steering files, custom agents, plugins and settings don't reach OMP sessions, and OMP's sessions
+  are stored there instead of among yours. Kiro's login is stored elsewhere, so it works unchanged. To use another directory,
+  set `KIRO_HOME` in the `kiro` entry's `env` (an absolute path that doesn't contain your home directory; Kiro ignores any
+  other and falls back to `~/.kiro`).
+- **Only OMP's tools.** The plugin maintains a Kiro agent, `omp-acp-provider` (`agents/omp-acp-provider.json` in its Kiro
+  home), whose only tools are OMP's (`@omp-native-tools`), and selects it as each session's mode. Earlier versions wrote it to
+  `~/.kiro/agents`, where it showed in your interactive agent list; the plugin removes that file, and Kiro's `.bak` of it, the
+  first time it starts Kiro, if the file's description says the plugin manages it. Kiro adds its own settings to the file
   (`permissions`, `kiroUpgrade`) and keeps a `.bak` copy when it does; the plugin compares only its own fields and rewrites the
   file only when one of them differs. After selecting the agent, the plugin reads the mode back from Kiro's reply: Kiro
   answers an agent it can't find with no error and stays in its default mode, so the readback is the only check. If Kiro
@@ -238,7 +244,7 @@ fallback, on both paths:
 Kiro bills in credits and reports no token counts, so OMP shows Kiro turns as 0 tokens and $0, with the credits in OMP's
 credit figure. Kiro reports a session's running credit total when a run ends, so on the persistent path a run's credits land on
 its last request, and a run that ends because the plugin starts a new session reports none. Kiro's own records
-(`~/.kiro/sessions/`) hold every turn's credits.
+(`sessions/` in the plugin's Kiro home) hold every turn's credits.
 
 ### Claude: the weekly limit
 

@@ -236,7 +236,7 @@ describe("ACP provider config and prompt", () => {
   test("Kiro: writes the locked-down agent and selects it as the mode before the model", async () => {
     await runAsKiro({ modes: ["vibe", "omp-acp-provider"], prompts: [{ actions: [{ text: "done" }] }] }, ({ dir, reply, records, log }) => {
       expect(reply.stopReason).toBe("stop");
-      const agentFile = JSON.parse(readFileSync(join(dir, ".kiro", "agents", "omp-acp-provider.json"), "utf8"));
+      const agentFile = JSON.parse(readFileSync(join(dir, "acp-provider", "kiro-home", "agents", "omp-acp-provider.json"), "utf8"));
       expect(agentFile.tools).toEqual(["@omp-native-tools"]);
       expect(agentFile.includeMcpJson).toBe(false);
       const sets = records.filter(entry => entry.dir === "in" && entry.message.method === "session/set_config_option")
@@ -879,7 +879,7 @@ describe("ACP provider config and prompt", () => {
       writeFileSync(path, JSON.stringify({ auto: { claude: true, kiro: true } }));
       const [claude, kiro] = __testing.readAgents(path);
       expect(__testing.agentEnvironment(claude!, inherited)).toEqual({ PATH: "/bin" });
-      expect(__testing.agentEnvironment(kiro!, inherited)).toEqual(inherited);
+      expect(__testing.agentEnvironment(kiro!, inherited)).toEqual({ ...inherited, KIRO_HOME: join(__testing.agentDirectory(inherited), "acp-provider", "kiro-home") });
       writeFileSync(path, JSON.stringify({ agents: [{ id: "claude", command: "claude-agent-acp", env: { CLAUDE_CODE_EXECUTABLE: "/pinned/claude" } }] }));
       const [configured] = __testing.readAgents(path);
       expect(__testing.agentEnvironment(configured!, inherited)).toEqual({ PATH: "/bin", CLAUDE_CODE_EXECUTABLE: "/pinned/claude" });

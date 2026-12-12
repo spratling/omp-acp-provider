@@ -12,13 +12,17 @@ upstream's.
 
 - `kiro`: permission requests are approved only for OMP's bridged tools; Kiro's built-in tools (its shell, file writes) are
   rejected and logged, so a fallback to Kiro can't change files or run commands outside OMP.
-- `kiro`: each session runs in the Kiro agent `omp-acp-provider`, which the plugin writes to `~/.kiro/agents/` and whose only
+- `kiro`: each session runs in the Kiro agent `omp-acp-provider`, which the plugin writes to its Kiro home and whose only
   tools are OMP's. The plugin reads the mode back from Kiro's reply, and the request fails before any prompt when Kiro
   doesn't offer the agent or reports another mode (Kiro accepts an unknown agent without an error); the log shows
   `mode-not-locked`. Earlier, such a session ran in Kiro's default mode with Kiro's own tools.
 
 ### Added
 
+- `kiro`: the plugin runs `kiro-cli` with its own Kiro home (`KIRO_HOME=~/.omp/agent/acp-provider/kiro-home`, or the `kiro`
+  entry's `env.KIRO_HOME`), so the user's Kiro skills, steering, custom agents, plugins and settings stay out of OMP sessions,
+  and OMP's sessions stay out of the user's. Kiro's login is unaffected. The agent file moves there; the one earlier versions
+  wrote to `~/.kiro/agents` (and Kiro's `.bak` of it) is removed if it is the plugin's.
 - `kiro`: persistent sessions, on by default (`persistentSession: false` turns them off). One Kiro session
   per OMP session, with tool calls held and answered in the same run; the session is locked to the agent `omp-acp-provider`
   before anything is sent, and OMP's system prompt goes at the head of the first message. A message sent while a tool runs

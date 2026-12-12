@@ -11,7 +11,7 @@ import {
   type AgentConfig,
 } from "./src/config";
 import { createAssistantWriter } from "./src/assistant-writer";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroSessionCredits, learnedKiroWindow, lockKiroMode } from "./src/kiro";
+import { applyKiroLimit, classifyKiroFailure, kiroSessionCredits, learnedKiroWindow, lockKiroMode, prepareKiroHome } from "./src/kiro";
 import {
   restartNotice, seedKiroWindows, startupKiroWindows, storeLearnedKiroWindow, learnedKiroWindows, windowDiffers,
 } from "./src/kiro-context";
@@ -245,13 +245,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             const useOmpSystemPrompt = shouldUseOmpSystemPrompt(agent, systemPrompt);
             const prompt = flattenPrompt(context, tools.length > 0, useOmpSystemPrompt);
             if (!prompt) throw new Error("ACP provider received an empty prompt");
-            if (agent.capabilities?.kiroAgentMode) {
-              try {
-                if (ensureKiroAgentFile().written) sessionLog().write("kiro-agent-file", { written: true });
-              } catch (error) {
-                sessionLog().write("kiro-agent-file-failed", { error: error instanceof Error ? error.message : String(error) });
-              }
-            }
+            if (agent.capabilities?.kiroAgentMode) prepareKiroHome(agent, sessionLog());
             try {
               await withAcp(agent, options.cwd || process.cwd(), acpController.signal, async (ctx, capabilities) => {
                 if (tools.length > 0) {
