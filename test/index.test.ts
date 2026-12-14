@@ -318,6 +318,54 @@ describe("ACP provider config and prompt", () => {
       .toEqual([expect.objectContaining({ count: 1, path: "one-shot", model: "claude/opus", forwarded: true })]);
   });
 
+  /** The models discovery reports for a fake agent registered as `fake`, given the fake agent's script options. */
+  async function discoveredInputs(script: Record<string, unknown>) {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: join(dir, "record.jsonl"), prompts: [], ...script }));
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "fake", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      process.env.HOME = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const provider = registrations.get("acp-fake")!;
+      const describe = (model: { id: string; input: readonly string[] }) => `${model.id}: ${model.input.join(", ")}`;
+      const startup = provider.models!.map(describe);
+      return { startup, discovered: (await provider.fetchDynamicModels!("unused")).map(describe) };
+    } finally {
+      if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+      if (previous.home === undefined) delete process.env.HOME;
+      else process.env.HOME = previous.home;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("discovery reports image input for every model when the agent reports image prompts", async () => {
+    expect(await discoveredInputs({ promptCapabilities: { image: true } })).toEqual({
+      startup: ["fake: text"],
+      discovered: ["fake: text, image", "fake/opus: text, image", "fake/sonnet: text, image"],
+    });
+    const textOnly = ["fake: text", "fake/opus: text", "fake/sonnet: text"];
+    expect((await discoveredInputs({})).discovered).toEqual(textOnly);
+    expect((await discoveredInputs({ promptCapabilities: { image: false } })).discovered).toEqual(textOnly);
+    expect((await discoveredInputs({ promptCapabilities: { image: true }, noModelOption: true })).discovered).toEqual(["fake: text, image"]);
+  });
+
+  test("agentModel reports image input only when asked to", () => {
+    const agent = { id: "fake", name: "Fake", command: "fake", args: [], env: {}, contextWindow: 1000, maxTokens: 100, modelOverrides: {} };
+    expect(__testing.agentModel(agent, "fake/opus").input).toEqual(["text"]);
+    expect(__testing.agentModel(agent, "fake/opus", "Opus", false, undefined, undefined, undefined, true).input)
+      .toEqual(["text", "image"]);
+  });
+
   test("one-shot: an empty request is still refused", async () => {
     const run = await runOneShot({ id: "fake" }, {}, { messages: [{ role: "user", content: "  " }] });
     expect(run.reply.stopReason).toBe("error");
