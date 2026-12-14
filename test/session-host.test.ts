@@ -33,6 +33,7 @@ afterEach(async () => {
 type ScriptOptions = {
   prompts: { actions: unknown[] }[]; refuseConcurrentPrompt?: boolean; ignoreCancel?: boolean; failUntil?: unknown;
   hang?: { method: string; configId?: string; skip?: number }; failMethod?: string;
+  promptCapabilities?: { image?: boolean };
 };
 
 function setup(script: ScriptOptions, hostOptions: Partial<SessionHostOptions> = {}) {
@@ -250,6 +251,32 @@ describe("SessionHost", () => {
     await request(host, [user("a"), first.message, user("b"), second.message, user("c")], { systemPrompt: "new rules", tools: tools.slice(0, 1) });
     expect(env.plans()).toEqual(["no-session", "system-changed", "tools-changed"]);
     expect(env.received("session/new")).toHaveLength(3);
+  });
+
+  test("images reach an agent that reports image prompts, on new input and on a reseed", async () => {
+    const env = setup({ promptCapabilities: { image: true }, prompts: [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }] });
+    const host = env.makeHost();
+    const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
+    const withImage = { role: "user", content: [{ type: "text", text: "look" }, image], timestamp: Date.now() } as UserMessage;
+    const first = await request(host, [withImage]);
+    await request(host, [withImage, first.message, user("again")], { systemPrompt: "new rules" });
+    expect(env.plans()).toEqual(["no-session", "system-changed"]);
+    const sent = env.received("session/prompt").map(message => message.params.prompt as Record<string, unknown>[]);
+    expect(sent[0]).toEqual([{ type: "text", text: "look" }, image]);
+    expect(sent[1]?.filter(block => block.type === "image")).toEqual([image]);
+    expect(env.logEvents().filter(entry => entry.event === "images").map(entry => [entry.count, entry.path, entry.model, entry.forwarded]))
+      .toEqual([[1, "persistent", "claude/opus", true], [1, "persistent", "claude/opus", true]]);
+  });
+
+  test("an agent that doesn't report image prompts gets the placeholder instead", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }] });
+    const host = env.makeHost();
+    const withImage = { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+      timestamp: Date.now() } as UserMessage;
+    await request(host, [withImage]);
+    expect(env.received("session/prompt")[0]?.params.prompt)
+      .toEqual([{ type: "text", text: "look" }, { type: "text", text: "[image attachment not forwarded to ACP]" }]);
+    expect(env.logEvents().find(entry => entry.event === "images")).toEqual(expect.objectContaining({ path: "persistent", forwarded: false }));
   });
 
   test("a process that exits reseeds with process-died", async () => {

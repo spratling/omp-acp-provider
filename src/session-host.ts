@@ -11,7 +11,7 @@ import { classifyFinalText, LimitReplyError } from "./limit-classifier";
 import {
   clear, planRequest, recordReseed, recordStep, systemKeyOf, toolsKeyOf, type HostLedger, type HostState, type ReseedReason,
 } from "./ledger";
-import { composeOmpSystemPrompt, inputPromptBlocks, type PromptBlock } from "./prompt-render";
+import { composeOmpSystemPrompt, inputPromptBlocks, sendableBlocks, type PromptBlock } from "./prompt-render";
 import type { SessionLog } from "./session-log";
 import { createHoldToolBridge, mcpToolContent, type HeldCall, type HoldToolBridge } from "./tool-bridge";
 import { applyContextUsage, mapPromptUsage, scaledContextTokens, type ContextUsageState } from "./usage-mapper";
@@ -123,6 +123,8 @@ export class SessionHost implements ProviderSessionState {
   #session?: ActiveSession;
   #bridge?: HoldToolBridge;
   #model: string | undefined;
+  /** The OMP model id of the latest request, for the `images` log event. */
+  #modelId = "";
   #modelConfigId: string | undefined;
   /** The model option's value when the session was created: the agent's default, which the bare model returns to. */
   #defaultModel: string | undefined;
@@ -179,6 +181,7 @@ export class SessionHost implements ProviderSessionState {
     this.#clearIdleTimer();
     const messages = context.messages as Message[];
     if ((messages.at(-1) as { role?: string } | undefined)?.role !== "toolResult") this.turns += 1;
+    this.#modelId = model.id;
     const selected = selectedModelOf(this.#options.agent, model.id);
     this.#observedModelId = selected ?? this.#options.agent.id;
     let outcomeWaiter = Promise.withResolvers<Outcome>();
@@ -437,7 +440,8 @@ export class SessionHost implements ProviderSessionState {
     if (!this.#session) throw new Error("ACP provider: no ACP session");
     this.#outstanding += 1;
     this.#runIdle ??= Promise.withResolvers<void>();
-    this.#session.prompt(blocks as Parameters<ActiveSession["prompt"]>[0]).catch(() => { /* read from the update queue */ });
+    const sendable = sendableBlocks(blocks, this.#process?.agentCapabilities, this.#options.log, { path: "persistent", model: this.#modelId });
+    this.#session.prompt(sendable as Parameters<ActiveSession["prompt"]>[0]).catch(() => { /* read from the update queue */ });
   }
 
   async #readUpdates(generation: number, session: ActiveSession): Promise<void> {
