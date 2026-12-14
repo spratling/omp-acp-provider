@@ -261,13 +261,13 @@ export function findCatalogModel(
 }
 
 export function agentModel(agent: AgentConfig, modelId = agent.id, modelName = agent.name, reasoning = false,
-  catalogModel?: CatalogModel, observedContextWindow?: number, runtimeModelMetadata?: ModelMetadataOverride): Model {
+  catalogModel?: CatalogModel, observedContextWindow?: number, runtimeModelMetadata?: ModelMetadataOverride, acceptsImages = false): Model {
   const modelValue = modelId.startsWith(`${agent.id}/`) ? modelId.slice(agent.id.length + 1) : modelId;
   const override = agent.modelOverrides[modelValue] ?? agent.modelOverrides[modelId];
   return {
     id: modelId, name: modelName, api: apiFor(agent.id), provider: `acp-${agent.id}`, baseUrl: `acp://${agent.id}`,
     reasoning: reasoning || catalogModel?.reasoning === true,
-    input: ["text"],
+    input: acceptsImages ? ["text", "image"] : ["text"],
     cost: {
       input: override?.cost?.input ?? runtimeModelMetadata?.cost?.input ?? catalogModel?.cost.input ?? 0,
       output: override?.cost?.output ?? runtimeModelMetadata?.cost?.output ?? catalogModel?.cost.output ?? 0,
@@ -284,7 +284,9 @@ export async function discover(agent: AgentConfig, cwd: string, modelQuery?: Ext
   const runtimeModels = readAgentRuntimeModelMetadata(agent, cwd);
   let found: Model[] = [agentModel(agent, agent.id, agent.name, false, undefined, observedContextWindows?.get(agent.id),
     getRuntimeModelMetadata(agent, agent.id, runtimeModels))];
-  await withAcp(agent, cwd, undefined, async ctx => {
+  await withAcp(agent, cwd, undefined, async (ctx, capabilities) => {
+    // The agent's own report decides image input; a models.yml override in OMP can change one model afterwards.
+    const acceptsImages = capabilities.promptCapabilities?.image === true;
     const session = await ctx.buildSession(cwd).start();
     try {
       const options = session.newSessionResponse.configOptions ?? [];
@@ -295,13 +297,18 @@ export async function discover(agent: AgentConfig, cwd: string, modelQuery?: Ext
         const supportsReasoning = options.some(option => option.category === "thought_level");
         found = [
           agentModel(agent, agent.id, agent.name, supportsReasoning, undefined, observedContextWindows?.get(agent.id),
-            getRuntimeModelMetadata(agent, agent.id, runtimeModels, providerHint)),
+            getRuntimeModelMetadata(agent, agent.id, runtimeModels, providerHint), acceptsImages),
           ...choices.map(choice => {
             const catalogModel = findCatalogModel(agent, choice.value, modelQuery, providerHint);
             return agentModel(agent, `${agent.id}/${choice.value}`, `${choice.name} (${agent.name})`, supportsReasoning,
-              catalogModel, observedContextWindows?.get(choice.value), getRuntimeModelMetadata(agent, choice.value, runtimeModels, providerHint));
+              catalogModel, observedContextWindows?.get(choice.value), getRuntimeModelMetadata(agent, choice.value, runtimeModels, providerHint),
+              acceptsImages);
           }),
         ];
+      } else {
+        // No model choices: the bare agent model as before, with the agent's image input.
+        found = [agentModel(agent, agent.id, agent.name, false, undefined, observedContextWindows?.get(agent.id),
+          getRuntimeModelMetadata(agent, agent.id, runtimeModels), acceptsImages)];
       }
       session.dispose();
     } catch (error) { session.dispose(); throw error; }

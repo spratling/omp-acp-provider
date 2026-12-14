@@ -127,8 +127,9 @@ the plugin's session logs; check for sensitive data before sharing them. Don't c
 - Auto-approval is not a sandbox. An agent can still use tools that aren't turned off and need no ACP permission request; MCP
   or plugin tools may also remain. Use the isolation your client or operating system offers.
 - ACP has no general system prompt field. CodeBuddy gets OMP's system prompt through `--system-prompt-file`, and `claude` on
-  the persistent path through `claude-agent-acp`'s `_meta.systemPrompt`. Other agents get OMP's system instructions merged with
-  the conversation into the ACP user prompt.
+  the persistent path through `claude-agent-acp`'s `_meta.systemPrompt`. Other agents get OMP's system instructions as the
+  first text block of the ACP user prompt. On the one-shot path the conversation follows in the same checkpoint format
+  persistent sessions use when they reseed: earlier turns marked as history, then the new input as plain content.
 - ACP v1's `usage_update` reports the current context token count, the window size and an optional running cost. The plugin
   records the window for later model refreshes and writes a reported USD/credits cost into the turn's usage; ACP has no
   input/output split of that cost. For `claude`, token counts and cost come from the prompt response instead (see below).
@@ -149,6 +150,40 @@ actual running cost, not a per-token price; without one, ACP gives no way to der
 The plugin doesn't give every model of one CLI the same window: one agent can switch models, accounts or proxy backends. It
 reads limits the client publishes locally first, then the OMP catalog by model id and namespace, then `modelOverrides`. It never
 reads CLI credentials to query an official models API.
+
+## Images
+
+A model accepts images when its agent reports `promptCapabilities.image` in the ACP `initialize` response. Discovery reads it
+and registers every model of that agent with `input: ["text", "image"]`, so OMP sends images to it directly instead of having
+its vision fallback describe them. `claude-agent-acp` 0.23.1 and `kiro-cli` report it (checked 2026-12-13); other agents
+depend on their version.
+
+- **One model that can't read images.** Mark it text-only in OMP's `~/.omp/agent/models.yml`. The key is
+  `<agent id>/<model choice>`; the bare agent model's key is the agent id (`claude`). `omp models acp-<agent id>` lists them.
+
+  ```yaml
+  providers:
+    acp-kiro:
+      modelOverrides:
+        "kiro/<model choice>":
+          input: [text]
+  ```
+
+  OMP then describes images for that model through its vision fallback. Don't mark a model image-capable this way if its
+  agent doesn't report image support: OMP stops describing images for it, and the plugin still sends
+  `[image attachment not forwarded to ACP]` in place of each image, since ACP doesn't allow sending images to such an agent.
+- **After upgrading**, run `omp models refresh` so cached model rows pick up the new `input`.
+- **The bare agent model** (`acp-claude/claude`, `acp-kiro/kiro`: the agent's model as its own settings choose it) is
+  registered at startup, before the agent has reported anything, and OMP keeps that row over the discovered one. For
+  `claude` it is image-capable, since every Claude model reads images. Other agents' bare models stay text-only: Kiro's
+  default can route to a model that can't read images. Use a named model (`<agent id>/<model choice>`) for images, or mark
+  the bare model image-capable under its key (the agent id) in `models.yml`.
+- **The vision fallback.** OMP describes images for text-only models with the `@vision` role, then `@default`, then the
+  active model, and only then the cheapest image-capable model. An ACP model can now be picked; each description then starts
+  an agent process and uses its quota or credits. Set `modelRoles.vision` to choose the model yourself.
+- **History.** One-shot requests send every earlier image again on every turn, and persistent sessions send them again on each
+  reseed. A long conversation with many screenshots can reach an agent's per-request image limit; compact it or start a new
+  session.
 
 ## Client-local model metadata
 
@@ -354,7 +389,9 @@ The plugin writes one JSON-lines log per OMP session and agent to `~/.omp/agent/
 (mode `0600`, folder `0700`), and deletes logs older than 7 days. It records limit verdicts, Claude Code's stderr on the
 persistent path, reseeds and their reasons, held calls, permission requests, and stalls. For `claude`, each request also gets a
 `request` line with hashes and counts only (number of messages and tools, hashes of the system prompt and tool list, whether it
-is a side request), never prompt text: it shows why a persistent session reseeded. The logs contain error texts and stderr;
+is a side request), never prompt text: it shows why a persistent session reseeded. Every prompt that carries images gets an
+`images` line with the count, the path (`one-shot` or `persistent`), the model and whether the images were forwarded (`false`
+when the agent doesn't report image support). The logs contain error texts and stderr;
 check them before sharing.
 
 ## Verification

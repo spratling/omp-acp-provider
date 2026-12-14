@@ -75,7 +75,7 @@ export class AgentRunError extends Error {
  * left the group and holds one can't keep the request open.
  */
 export async function withAcp(agent: AgentConfig, cwd: string, signal: AbortSignal | undefined,
-  run: (connection: acp.ClientConnection["agent"], capabilities: { mcpCapabilities?: { http?: boolean; sse?: boolean } }) => Promise<void>,
+  run: (connection: acp.ClientConnection["agent"], capabilities: NonNullable<acp.InitializeResponse["agentCapabilities"]>) => Promise<void>,
   permission: (params: acp.RequestPermissionRequest) => Promise<acp.RequestPermissionResponse>,
   systemPrompt?: string,
 ): Promise<void> {

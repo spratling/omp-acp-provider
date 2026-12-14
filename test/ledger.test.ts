@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AssistantMessage, Message, Tool, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { clear, planRequest, recordReseed, recordStep, systemKeyOf, toolsKeyOf, type HostLedger, type HostState } from "../src/ledger";
-import { replayBlocks } from "../src/prompt-render";
+import { inputPromptBlocks, replayBlocks } from "../src/prompt-render";
 
 const user = (text: string): UserMessage => ({ role: "user", content: text, timestamp: 1 }) as UserMessage;
 const assistant = (text: string, toolCallId?: string): AssistantMessage => ({
@@ -147,5 +147,12 @@ describe("replayBlocks", () => {
 
   test("a history of only input is sent as plain content", () => {
     expect(replayBlocks([user("hello")])).toEqual([{ type: "text", text: "hello" }]);
+  });
+
+  test("an image part with no data becomes the placeholder text, in history and in new input", () => {
+    const noData = { role: "user", content: [{ type: "text", text: "see" }, { type: "image" }], timestamp: 1 } as unknown as UserMessage;
+    const placeholder = { type: "text" as const, text: "[image attachment not forwarded to ACP]" };
+    expect(replayBlocks([noData, assistant("ok"), user("next")])).toContainEqual(placeholder);
+    expect(inputPromptBlocks([noData])).toEqual([{ type: "text", text: "see" }, placeholder]);
   });
 });

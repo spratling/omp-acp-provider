@@ -1,4 +1,9 @@
+import type { SessionLog } from "./session-log";
+
 export type PromptContext = { systemPrompt?: string | string[]; messages: unknown[] };
+
+/** What an agent gets in place of an image it can't take, or an image part with no data. */
+export const IMAGE_PLACEHOLDER = "[image attachment not forwarded to ACP]";
 
 export const OMP_TOOL_POLICY = "For workspace and environment actions, prefer the MCP tools advertised by `omp-native-tools` over ACP client built-in tools. Make actual tool calls; never imitate them with XML, JSON, or text. If an OMP tool you need is unavailable, say so without claiming to have used it.";
 
@@ -9,28 +14,6 @@ export function promptInstructions(context: Pick<PromptContext, "systemPrompt">)
 
 export function composeOmpSystemPrompt(context: PromptContext, useOmpTools: boolean): string {
   return [...(useOmpTools ? [OMP_TOOL_POLICY] : []), ...promptInstructions(context)].join("\n\n").trim();
-}
-
-export function flattenPrompt(context: PromptContext, useOmpTools = false, omitSystemInstructions = false): string {
-  const lines = omitSystemInstructions ? [] : useOmpTools ? [`[OMP tool policy]\n${OMP_TOOL_POLICY}`] : [];
-  if (!omitSystemInstructions) lines.push(...promptInstructions(context).map(text => `[System instructions]\n${text}`));
-  for (const raw of context.messages) {
-    if (!raw || typeof raw !== "object") continue;
-    const message = raw as { role?: string; content?: unknown; toolName?: string; toolCallId?: string; isError?: boolean };
-    if (message.role === "system") continue;
-    const role = message.role === "assistant" ? "Assistant" : message.role === "toolResult" ? `Tool result ${message.toolName ?? ""}` : "User";
-    const content = typeof message.content === "string" ? message.content : Array.isArray(message.content)
-      ? message.content.map((part: unknown) => {
-        if (!part || typeof part !== "object") return "";
-        const p = part as { type?: string; text?: string; name?: string; arguments?: unknown };
-        if (p.type === "text") return p.text ?? "";
-        if (p.type === "image") return "[image attachment not forwarded to ACP]";
-        if (p.type === "toolCall") return `[OMP tool call ${p.name ?? "unknown"}]\n${JSON.stringify(p.arguments ?? {})}`;
-        return "";
-      }).filter(Boolean).join("\n") : "";
-    if (content) lines.push(`[${role}]\n${content}`);
-  }
-  return lines.join("\n\n").trim();
 }
 
 export function toolNotice(update: { sessionUpdate?: string; title?: string | null; status?: string | null }): string {
@@ -61,17 +44,20 @@ function isInput(message: ReplayMessage): boolean {
   return message.role === "user" || message.role === "developer";
 }
 
+/** One text or image part as prompt content; an image without data becomes the placeholder. Other parts give nothing. */
+function partBlocks(part: { type: string; text?: string; data?: string; mimeType?: string }): PromptBlock[] {
+  if (part.type === "text") return [{ type: "text", text: part.text ?? "" }];
+  if (part.type !== "image") return [];
+  return part.data && part.mimeType ? [{ type: "image", data: part.data, mimeType: part.mimeType }] : [{ type: "text", text: IMAGE_PLACEHOLDER }];
+}
+
 function inputContentBlocks(content: ReplayMessage["content"]): PromptBlock[] {
   if (typeof content === "string") return [{ type: "text", text: content }];
-  return content.flatMap((part): PromptBlock[] => {
-    if (part.type === "text") return [{ type: "text", text: part.text ?? "" }];
-    if (part.type === "image" && part.data && part.mimeType) return [{ type: "image", data: part.data, mimeType: part.mimeType }];
-    return [];
-  });
+  return content.flatMap(partBlocks);
 }
 
 /**
- * The prompt for a reseed: earlier messages as labeled history blocks, then the trailing input
+ * The conversation as prompt content, for a reseed and for every one-shot request: earlier messages as labeled history blocks, then the trailing input
  * messages as plain content, in antigravity-cli's format. With no trailing input (the history ends
  * with a tool result), the header asks Claude to continue from the last tool result. No size cap:
  * OMP's compaction keeps the history within the model's context.
@@ -95,8 +81,7 @@ export function replayBlocks(messages: readonly unknown[]): PromptBlock[] {
       if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
       else {
         for (const part of message.content) {
-          if (part.type === "text") blocks.push({ type: "text", text: part.text ?? "" });
-          else if (part.type === "image" && part.data && part.mimeType) blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+          if (part.type === "text" || part.type === "image") blocks.push(...partBlocks(part));
           else if (part.type === "thinking") blocks.push({ type: "text", text: `<thinking>${part.thinking ?? ""}</thinking>` });
           else if (part.type === "toolCall") {
             blocks.push({ type: "text", text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${JSON.stringify(part.arguments ?? {})}</tool_call>` });
@@ -114,4 +99,56 @@ export function replayBlocks(messages: readonly unknown[]): PromptBlock[] {
 /** A resume's new input messages as prompt content. */
 export function inputPromptBlocks(messages: readonly unknown[]): PromptBlock[] {
   return messages.flatMap(message => inputContentBlocks((message as ReplayMessage).content));
+}
+
+/**
+ * A one-shot request's prompt: the OMP tool policy and system instructions in one text block, labeled as the plugin has
+ * always sent them (left out when the agent gets the system prompt another way), then the conversation in the replay
+ * format. The block ends with a blank line, for agents that join text blocks without a separator.
+ */
+export function oneShotPromptBlocks(context: PromptContext, useOmpTools = false, omitSystemInstructions = false): PromptBlock[] {
+  const lines = omitSystemInstructions ? [] : [
+    ...(useOmpTools ? [`[OMP tool policy]\n${OMP_TOOL_POLICY}`] : []),
+    ...promptInstructions(context).map(text => `[System instructions]\n${text}`),
+  ];
+  const system: PromptBlock[] = lines.length > 0 ? [{ type: "text", text: `${lines.join("\n\n")}\n\n` }] : [];
+  return [...system, ...replayBlocks(context.messages)];
+}
+
+/** True when some message has content to send: text, an image, thinking or a tool call. */
+export function hasMessageContent(messages: readonly unknown[]): boolean {
+  return messages.some(raw => {
+    if (!raw || typeof raw !== "object") return false;
+    const message = raw as { role?: string; content?: unknown };
+    if (message.role === "system") return false;
+    if (typeof message.content === "string") return message.content.trim().length > 0;
+    if (!Array.isArray(message.content)) return false;
+    return message.content.some((part: unknown) => {
+      if (!part || typeof part !== "object") return false;
+      const p = part as { type?: string; text?: string };
+      return p.type === "text" ? (p.text ?? "").trim().length > 0 : p.type === "image" || p.type === "thinking" || p.type === "toolCall";
+    });
+  });
+}
+
+/**
+ * Only an agent that reports `promptCapabilities.image` gets image blocks (ACP: clients must restrict prompt content to
+ * the prompt capabilities). For any other agent each image becomes the placeholder text.
+ */
+export function gateImages(blocks: PromptBlock[], capabilities: { promptCapabilities?: { image?: boolean } | null } | undefined):
+  { blocks: PromptBlock[]; images: number; forwarded: boolean } {
+  const images = blocks.filter(block => block.type === "image").length;
+  if (images === 0 || capabilities?.promptCapabilities?.image === true) return { blocks, images, forwarded: true };
+  return {
+    blocks: blocks.map(block => block.type === "image" ? { type: "text", text: IMAGE_PLACEHOLDER } : block),
+    images, forwarded: false,
+  };
+}
+
+/** The blocks to send, after `gateImages`, with an `images` log event when the prompt carries any. */
+export function sendableBlocks(blocks: PromptBlock[], capabilities: Parameters<typeof gateImages>[1], log: SessionLog,
+  details: { path: "one-shot" | "persistent"; model: string }): PromptBlock[] {
+  const gated = gateImages(blocks, capabilities);
+  if (gated.images > 0) log.write("images", { count: gated.images, path: details.path, model: details.model, forwarded: gated.forwarded });
+  return gated.blocks;
 }

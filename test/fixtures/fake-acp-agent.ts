@@ -59,6 +59,10 @@ type Script = {
   hang?: { method: string; configId?: string; skip?: number };
   /** Answers every request for this method with a JSON-RPC error. */
   failMethod?: string;
+  /** Reported in `initialize`'s `agentCapabilities`; left out when unset. */
+  promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
+  /** Leaves the model select out of `session/new`, as an agent without model choices does. */
+  noModelOption?: boolean;
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
@@ -246,7 +250,9 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   switch (message.method) {
     case "initialize":
-      send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+      send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentCapabilities: {
+        mcpCapabilities: { http: true }, ...(script.promptCapabilities ? { promptCapabilities: script.promptCapabilities } : {}),
+      } } });
       return;
     case "session/new": {
       const meta = params._meta as { claudeCode?: { options?: { mcpServers?: Record<string, { url: string; headers: Record<string, string> }> } } } | undefined;
@@ -262,8 +268,8 @@ createInterface({ input: process.stdin }).on("line", line => {
         configOptions: [
           ...(script.modes ? [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: script.modes[0],
             options: script.modes.map(value => ({ name: value, value })) }] : []),
-          { id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
-            options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] },
+          ...(script.noModelOption ? [] : [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
+            options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] }]),
         ],
       } });
       return;

@@ -18,7 +18,10 @@ import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
   readAgentRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
 } from "./src/model-catalog";
-import { composeOmpSystemPrompt, flattenPrompt, promptInstructions, toolNotice } from "./src/prompt-render";
+import {
+  composeOmpSystemPrompt, gateImages, hasMessageContent, OMP_TOOL_POLICY, oneShotPromptBlocks, promptInstructions, sendableBlocks,
+  toolNotice,
+} from "./src/prompt-render";
 import { systemKeyOf, toolsKeyOf } from "./src/ledger";
 import { SessionHost, hostFor, liveHostCount, stallError } from "./src/session-host";
 import { openSessionLog, type SessionLog } from "./src/session-log";
@@ -126,7 +129,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
     // Kiro: the measured windows shipped with the plugin, reported when OMP reads the model list (decision W1).
     const observedContextWindows = new Map<string, number>(agent.capabilities?.kiroAgentMode ? Object.entries(seedKiroWindows()) : []);
     const runtimeModels = readAgentRuntimeModelMetadata(agent);
-    const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels))];
+    const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels),
+      agent.capabilities?.bareModelImageInput === true)];
     pi.registerProvider(`acp-${agent.id}`, {
       api: apiFor(agent.id),
       baseUrl: `acp://${agent.id}`,
@@ -209,8 +213,10 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             const tools = context.tools ?? [];
             const systemPrompt = composeOmpSystemPrompt(context, tools.length > 0);
             const useOmpSystemPrompt = shouldUseOmpSystemPrompt(agent, systemPrompt);
-            const prompt = flattenPrompt(context, tools.length > 0, useOmpSystemPrompt);
-            if (!prompt) throw new Error("ACP provider received an empty prompt");
+            const promptBlocks = oneShotPromptBlocks(context, tools.length > 0, useOmpSystemPrompt);
+            // The replay adds header and tag text even for empty messages, so check the request itself.
+            const systemBlocks = oneShotPromptBlocks({ ...context, messages: [] }, tools.length > 0, useOmpSystemPrompt);
+            if (systemBlocks.length === 0 && !hasMessageContent(context.messages)) throw new Error("ACP provider received an empty prompt");
             if (agent.capabilities?.kiroAgentMode) prepareKiroHome(agent, sessionLog());
             try {
               await withAcp(agent, options.cwd || process.cwd(), acpController.signal, async (ctx, capabilities) => {
@@ -255,7 +261,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                       sessionId: session.sessionId, configId: modelOption.id, value: selectedModel,
                     }, { cancellationSignal: acpController.signal });
                   }
-                  const run = session.prompt(prompt, { cancellationSignal: acpController.signal });
+                  const prompt = sendableBlocks(promptBlocks, capabilities, sessionLog(), { path: "one-shot", model: model.id });
+                  const run = session.prompt(prompt as Parameters<typeof session.prompt>[0], { cancellationSignal: acpController.signal });
                   const updates = (async () => {
                     for (;;) {
                       const event = await session.nextUpdate();
@@ -332,5 +339,5 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
 export const __testing = {
   readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, inputDuringHoldNotice, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
   codeBuddyLocalStorageDirectory, currentModelProvider,
-  flattenPrompt, promptInstructions, composeOmpSystemPrompt, shouldUseOmpSystemPrompt, prepareAgentLaunch, toolNotice, allowPermissionRequest, createOmpToolBridge,
+  oneShotPromptBlocks, gateImages, OMP_TOOL_POLICY, promptInstructions, composeOmpSystemPrompt, shouldUseOmpSystemPrompt, prepareAgentLaunch, toolNotice, allowPermissionRequest, createOmpToolBridge,
 };

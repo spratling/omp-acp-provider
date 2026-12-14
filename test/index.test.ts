@@ -132,11 +132,7 @@ describe("ACP provider config and prompt", () => {
         expect(launch.args.slice(agent.args.length, agent.args.length + 2)).toEqual(["--tools", ""]);
         expect(launch.args.at(-2)).toBe("--system-prompt-file");
         expect(readFileSync(promptPath, "utf8")).toBe(systemPrompt);
-        const prompt = __testing.flattenPrompt(context, true, true);
-        expect(prompt).not.toContain("OMP system rules");
-        expect(prompt).not.toContain("[OMP tool policy]");
-        expect(prompt).toContain("[User]");
-        expect(prompt).toContain("run task");
+        expect(__testing.oneShotPromptBlocks(context, true, true)).toEqual([{ type: "text", text: "run task" }]);
       } finally { launch.cleanup(); }
       expect(() => readFileSync(promptPath, "utf8")).toThrow();
 
@@ -249,6 +245,154 @@ describe("ACP provider config and prompt", () => {
 
   const prompts = (records: Record<string, any>[]) =>
     records.filter(entry => entry.dir === "in" && entry.message.method === "session/prompt");
+
+  /**
+   * Runs one request on the fake agent through the one-shot path, as agent `agentId`, with the request's own messages,
+   * tools and options. Returns the prompt blocks the agent received and the request's session log.
+   */
+  async function runOneShot(agent: Record<string, unknown>, script: Record<string, unknown>,
+    context: Record<string, unknown>, options: Record<string, unknown> = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
+    const recordPath = join(dir, "record.jsonl");
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: recordPath, prompts: [{ actions: [{ text: "done" }] }], ...script }));
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath], ...agent },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      process.env.HOME = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const id = String(agent.id);
+      const provider = registrations.get(`acp-${id}`)!;
+      const model = { ...provider.models![0], id: `${id}/opus` } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[0];
+      const reply = await provider.streamSimple!(
+        model,
+        context as unknown as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[1],
+        { cwd: dir, sessionId: "one-shot", ...options } as Parameters<NonNullable<ProviderConfig["streamSimple"]>>[2],
+      ).result();
+      const records = existsSync(recordPath) ? readFileSync(recordPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line)) : [];
+      const sent = records.filter(entry => entry.dir === "in" && entry.message.method === "session/prompt");
+      const logPath = join(dir, "logs", "acp-provider", `one-shot-${id}.log`);
+      const log = existsSync(logPath) ? readFileSync(logPath, "utf8").trimEnd().split("\n").map(line => JSON.parse(line)) : [];
+      return { reply, prompt: sent.at(-1)?.message.params.prompt as Record<string, unknown>[] | undefined, log };
+    } finally {
+      if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+      if (previous.home === undefined) delete process.env.HOME;
+      else process.env.HOME = previous.home;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const imageRequest = { messages: [{ role: "user", content: [
+    { type: "text", text: "what is this?" }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" },
+  ] }] };
+  const readTool = { name: "read", description: "Read a file", parameters: { type: "object", properties: {} } };
+
+  test("one-shot: a request with an image and no tools sends the image to an agent that takes images", async () => {
+    const run = await runOneShot({ id: "fake" }, { promptCapabilities: { image: true } }, imageRequest);
+    expect(run.reply.stopReason).toBe("stop");
+    expect(run.prompt).toEqual([{ type: "text", text: "what is this?" }, { type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+    expect(run.log.filter(entry => entry.event === "images"))
+      .toEqual([expect.objectContaining({ count: 1, path: "one-shot", model: "fake/opus", forwarded: true })]);
+  });
+
+  test("one-shot: an agent that doesn't report image prompts gets the placeholder", async () => {
+    const run = await runOneShot({ id: "fake" }, {}, imageRequest);
+    expect(run.prompt).toEqual([{ type: "text", text: "what is this?" }, { type: "text", text: "[image attachment not forwarded to ACP]" }]);
+    expect(run.log.filter(entry => entry.event === "images"))
+      .toEqual([expect.objectContaining({ count: 1, path: "one-shot", forwarded: false })]);
+  });
+
+  test("one-shot: a subagent request with tools on a persistent-session agent sends the image", async () => {
+    const run = await runOneShot({ id: "claude", persistentSession: true }, { promptCapabilities: { image: true } },
+      { ...imageRequest, tools: [readTool] }, { parentSessionId: "parent" });
+    expect(run.prompt?.filter(block => block.type === "image")).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+    expect(run.log.filter(entry => entry.event === "images"))
+      .toEqual([expect.objectContaining({ count: 1, path: "one-shot", model: "claude/opus", forwarded: true })]);
+  });
+
+  /** The models discovery reports for a fake agent registered as `fake`, given the fake agent's script options. */
+  async function discoveredInputs(script: Record<string, unknown>) {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
+    const scriptPath = join(dir, "script.json");
+    writeFileSync(scriptPath, JSON.stringify({ record: join(dir, "record.jsonl"), prompts: [], ...script }));
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
+        { id: "fake", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
+      ] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      process.env.HOME = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      const provider = registrations.get("acp-fake")!;
+      const describe = (model: { id: string; input: readonly string[] }) => `${model.id}: ${model.input.join(", ")}`;
+      const startup = provider.models!.map(describe);
+      return { startup, discovered: (await provider.fetchDynamicModels!("unused")).map(describe) };
+    } finally {
+      if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+      if (previous.home === undefined) delete process.env.HOME;
+      else process.env.HOME = previous.home;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("discovery reports image input for every model when the agent reports image prompts", async () => {
+    expect(await discoveredInputs({ promptCapabilities: { image: true } })).toEqual({
+      startup: ["fake: text"],
+      discovered: ["fake: text, image", "fake/opus: text, image", "fake/sonnet: text, image"],
+    });
+    const textOnly = ["fake: text", "fake/opus: text", "fake/sonnet: text"];
+    expect((await discoveredInputs({})).discovered).toEqual(textOnly);
+    expect((await discoveredInputs({ promptCapabilities: { image: false } })).discovered).toEqual(textOnly);
+    expect((await discoveredInputs({ promptCapabilities: { image: true }, noModelOption: true })).discovered).toEqual(["fake: text, image"]);
+  });
+
+  test("the claude preset registers its bare model as image-capable at startup; other agents don't", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ auto: { claude: true, kiro: true }, agents: [{ id: "fake", command: "fake" }] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      expect(registrations.get("acp-claude")!.models!.map(model => model.input)).toEqual([["text", "image"]]);
+      expect(registrations.get("acp-kiro")!.models!.map(model => model.input)).toEqual([["text"]]);
+      expect(registrations.get("acp-fake")!.models!.map(model => model.input)).toEqual([["text"]]);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("agentModel reports image input only when asked to", () => {
+    const agent = { id: "fake", name: "Fake", command: "fake", args: [], env: {}, contextWindow: 1000, maxTokens: 100, modelOverrides: {} };
+    expect(__testing.agentModel(agent, "fake/opus").input).toEqual(["text"]);
+    expect(__testing.agentModel(agent, "fake/opus", "Opus", false, undefined, undefined, undefined, true).input)
+      .toEqual(["text", "image"]);
+  });
+
+  test("one-shot: an empty request is still refused", async () => {
+    const run = await runOneShot({ id: "fake" }, {}, { messages: [{ role: "user", content: "  " }] });
+    expect(run.reply.stopReason).toBe("error");
+    expect(run.reply.errorMessage).toContain("empty prompt");
+    expect(run.prompt).toBeUndefined();
+  });
 
   test("Kiro: fails before any prompt when Kiro doesn't offer the agent", async () => {
     await runAsKiro({ modes: ["vibe"], prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records, log }) => {
@@ -632,7 +776,7 @@ describe("ACP provider config and prompt", () => {
     try {
       writeFileSync(path, JSON.stringify({ auto: { claude: true, codex: true } }));
       const auto = __testing.readAgents(path);
-      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, persistentSession: true, tokenUsage: true });
+      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, persistentSession: true, tokenUsage: true, bareModelImageInput: true });
       expect(auto.find(agent => agent.id === "codex")?.capabilities).toBeUndefined();
       writeFileSync(path, JSON.stringify({ agents: [
         { id: "claude", command: "custom-claude-acp" },
@@ -640,7 +784,7 @@ describe("ACP provider config and prompt", () => {
         { id: "constructor", command: "agent" },
       ] }));
       const configured = __testing.readAgents(path);
-      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, persistentSession: true, tokenUsage: true }, undefined, undefined]);
+      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, persistentSession: true, tokenUsage: true, bareModelImageInput: true }, undefined, undefined]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1044,14 +1188,51 @@ describe("ACP provider config and prompt", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("replays system instructions and conversation while marking images omitted", () => {
-    const prompt = __testing.flattenPrompt({ systemPrompt: "Use concise answers", messages: [
-      { role: "user", content: "first turn", timestamp: 1 },
-      { role: "assistant", content: [{ type: "text", text: "prior answer" }], timestamp: 2 },
-      { role: "user", content: [{ type: "text", text: "next" }, { type: "image", data: "abc", mimeType: "image/png" }], timestamp: 3 },
-    ] });
-    expect(prompt).toContain("[System instructions]\nUse concise answers");
-    expect(prompt).toContain("[Assistant]\nprior answer");
-    expect(prompt).toContain("[image attachment not forwarded to ACP]");
+  test("builds one-shot prompts as the system block, then the conversation in the replay format", () => {
+    const header = "<conversation-checkpoint>\nThe following labelled messages replay the earlier conversation, "
+      + "including its images and tool results. They are history, not requests to repeat completed tool calls. ";
+    const policy = `[OMP tool policy]\n${__testing.OMP_TOOL_POLICY}`;
+    expect(__testing.oneShotPromptBlocks({ systemPrompt: "Use concise answers", messages: [{ role: "user", content: "hi" }] }, true))
+      .toEqual([{ type: "text", text: `${policy}\n\n[System instructions]\nUse concise answers\n\n` }, { type: "text", text: "hi" }]);
+    expect(__testing.oneShotPromptBlocks({ systemPrompt: "Use concise answers", messages: [{ role: "user", content: "hi" }] }, true, true))
+      .toEqual([{ type: "text", text: "hi" }]);
+    expect(__testing.oneShotPromptBlocks({ messages: [{ role: "user", content: "hi" }] })).toEqual([{ type: "text", text: "hi" }]);
+
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data: "abc", mimeType: "image/png" }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "thinking", thinking: "plan" }, { type: "toolCall", id: "t1", name: "read", arguments: { path: "a.png" } }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "t1", toolName: "read", isError: false,
+        content: [{ type: "text", text: "read a.png" }, { type: "image", data: "def", mimeType: "image/jpeg" }, { type: "image" }], timestamp: 3 },
+    ];
+    expect(__testing.oneShotPromptBlocks({ messages })).toEqual([
+      { type: "text", text: `${header}Continue from the last tool result.` },
+      { type: "text", text: "<user>" },
+      { type: "text", text: "look" },
+      { type: "image", data: "abc", mimeType: "image/png" },
+      { type: "text", text: "</user>" },
+      { type: "text", text: "<assistant>" },
+      { type: "text", text: "<thinking>plan</thinking>" },
+      { type: "text", text: '<tool_call id="t1" name="read">{"path":"a.png"}</tool_call>' },
+      { type: "text", text: "</assistant>" },
+      { type: "text", text: '<tool_result id="t1" name="read" error=false>' },
+      { type: "text", text: "read a.png" },
+      { type: "image", data: "def", mimeType: "image/jpeg" },
+      { type: "text", text: "[image attachment not forwarded to ACP]" },
+      { type: "text", text: "</tool_result>" },
+      { type: "text", text: "</conversation-checkpoint>" },
+    ]);
+  });
+
+  test("sends images only to agents that report image prompts", () => {
+    const blocks = [
+      { type: "text" as const, text: "a" }, { type: "image" as const, data: "x", mimeType: "image/png" },
+      { type: "image" as const, data: "y", mimeType: "image/png" },
+    ];
+    expect(__testing.gateImages(blocks, { promptCapabilities: { image: true } })).toEqual({ blocks, images: 2, forwarded: true });
+    const placeholder = { type: "text" as const, text: "[image attachment not forwarded to ACP]" };
+    for (const capabilities of [{ promptCapabilities: { image: false } }, { promptCapabilities: {} }, {}, undefined]) {
+      expect(__testing.gateImages(blocks, capabilities)).toEqual({ blocks: [blocks[0], placeholder, placeholder], images: 2, forwarded: false });
+    }
+    expect(__testing.gateImages([blocks[0]!], undefined)).toEqual({ blocks: [blocks[0]], images: 0, forwarded: true });
   });
 });

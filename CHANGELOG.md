@@ -3,6 +3,31 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## 0.4.0 - 2026-12-14
+
+### Added
+
+- ACP models accept images when their agent reports `promptCapabilities.image` in `initialize`, as `claude-agent-acp` and
+  `kiro-cli` do. OMP sends them images directly instead of having its vision fallback describe them. Run `omp models refresh`
+  after upgrading so cached model rows pick this up.
+- `claude`: the bare agent model (`acp-claude/claude`) is image-capable from startup. Other agents' bare models stay
+  text-only, since OMP keeps the row registered before the agent reports anything.
+- A model that can't read images can be marked text-only with `input: [text]` under
+  `providers.acp-<agent id>.modelOverrides."<agent id>/<model choice>"` in OMP's `models.yml`.
+- An `images` line in the session log for every prompt that carries images: count, path, model, and whether they were
+  forwarded.
+
+### Changed
+
+- One-shot requests send images to the agent instead of `[image attachment not forwarded to ACP]`. One-shot requests are
+  every request of an agent without persistent sessions, and for `claude` and `kiro` subagent and side requests, requests
+  without tools (OMP's image descriptions among them), and requests made while both persistent sessions are busy.
+- One-shot prompts use the checkpoint format persistent sessions use when they reseed, after one block with OMP's system
+  instructions: earlier turns are marked as history, keep tool call ids and error flags, and include earlier thinking; the new
+  input follows as plain content.
+- An agent that doesn't report image prompts gets the placeholder text in place of each image on every path, as ACP requires.
+  An image with no data becomes the placeholder text on the persistent path too, where it used to be dropped.
+
 ## 0.3.2 - 2026-12-12
 
 ### Fixed
