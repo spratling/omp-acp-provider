@@ -173,6 +173,9 @@ depend on their version.
   agent doesn't report image support: OMP stops describing images for it, and the plugin still sends
   `[image attachment not forwarded to ACP]` in place of each image, since ACP doesn't allow sending images to such an agent.
 - **After upgrading**, run `omp models refresh` so cached model rows pick up the new `input`.
+- **The bare agent model** (`acp-claude/claude`, `acp-kiro/kiro`) stays text-only: OMP keeps the row the plugin registers at
+  startup, before the agent has reported anything, over the discovered one. Use the `<agent id>/default` model for the
+  agent's default with images, or mark the bare model image-capable under its key (`"claude"`) in `models.yml`.
 - **The vision fallback.** OMP describes images for text-only models with the `@vision` role, then `@default`, then the
   active model, and only then the cheapest image-capable model. An ACP model can now be picked; each description then starts
   an agent process and uses its quota or credits. Set `modelRoles.vision` to choose the model yourself.
