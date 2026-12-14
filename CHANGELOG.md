@@ -10,6 +10,8 @@ upstream's.
 - ACP models accept images when their agent reports `promptCapabilities.image` in `initialize`, as `claude-agent-acp` and
   `kiro-cli` do. OMP sends them images directly instead of having its vision fallback describe them. Run `omp models refresh`
   after upgrading so cached model rows pick this up.
+- `claude`: the bare agent model (`acp-claude/claude`) is image-capable from startup. Other agents' bare models stay
+  text-only, since OMP keeps the row registered before the agent reports anything.
 - A model that can't read images can be marked text-only with `input: [text]` under
   `providers.acp-<agent id>.modelOverrides."<agent id>/<model choice>"` in OMP's `models.yml`.
 - An `images` line in the session log for every prompt that carries images: count, path, model, and whether they were

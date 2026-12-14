@@ -28,6 +28,11 @@ export type PresetCapabilities = {
   kiroAgentMode?: boolean;
   /** Kiro: recognize Kiro's usage-limit errors, so OMP's fallback can switch model. */
   kiroLimitRecognition?: boolean;
+  /**
+   * Every model the agent can run reads images, so the bare agent model registered at startup, before the agent has
+   * reported anything, can say so. OMP keeps that row over the discovered one.
+   */
+  bareModelImageInput?: boolean;
 };
 
 export type AgentConfig = {
@@ -79,7 +84,8 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   auggie: { id: "auggie", name: "Auggie", command: "auggie", args: ["--acp"], env: { AUGMENT_DISABLE_AUTO_UPDATE: "1" } },
   bob: { id: "bob", name: "IBM Bob", command: "bob", args: ["acp"] },
   claude: { id: "claude", name: "Claude Agent", command: "claude-agent-acp", args: [], metadataProvider: "anthropic",
-    capabilities: { limitRecognition: true, persistentSession: true, tokenUsage: true }, unsetEnv: ["CLAUDE_CODE_EXECUTABLE"] },
+    capabilities: { limitRecognition: true, persistentSession: true, tokenUsage: true, bareModelImageInput: true },
+    unsetEnv: ["CLAUDE_CODE_EXECUTABLE"] },
   cline: { id: "cline", name: "Cline", command: "cline", args: ["--acp"] },
   codebuddy: { id: "codebuddy", name: "CodeBuddy", command: "codebuddy", args: ["--acp"], metadataProvider: "codebuddy" },
   codex: { id: "codex", name: "Codex", command: "codex-acp", args: [], metadataProvider: "openai" },

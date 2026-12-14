@@ -129,7 +129,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
     // Kiro: the measured windows shipped with the plugin, reported when OMP reads the model list (decision W1).
     const observedContextWindows = new Map<string, number>(agent.capabilities?.kiroAgentMode ? Object.entries(seedKiroWindows()) : []);
     const runtimeModels = readAgentRuntimeModelMetadata(agent);
-    const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels))];
+    const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels),
+      agent.capabilities?.bareModelImageInput === true)];
     pi.registerProvider(`acp-${agent.id}`, {
       api: apiFor(agent.id),
       baseUrl: `acp://${agent.id}`,

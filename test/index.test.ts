@@ -359,6 +359,27 @@ describe("ACP provider config and prompt", () => {
     expect((await discoveredInputs({ promptCapabilities: { image: true }, noModelOption: true })).discovered).toEqual(["fake: text, image"]);
   });
 
+  test("the claude preset registers its bare model as image-capable at startup; other agents don't", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    try {
+      writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ auto: { claude: true, kiro: true }, agents: [{ id: "fake", command: "fake" }] }));
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const registrations = new Map<string, ProviderConfig>();
+      ompAcpProvider({
+        registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
+        on: () => {},
+      } as unknown as ExtensionAPI);
+      expect(registrations.get("acp-claude")!.models!.map(model => model.input)).toEqual([["text", "image"]]);
+      expect(registrations.get("acp-kiro")!.models!.map(model => model.input)).toEqual([["text"]]);
+      expect(registrations.get("acp-fake")!.models!.map(model => model.input)).toEqual([["text"]]);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("agentModel reports image input only when asked to", () => {
     const agent = { id: "fake", name: "Fake", command: "fake", args: [], env: {}, contextWindow: 1000, maxTokens: 100, modelOverrides: {} };
     expect(__testing.agentModel(agent, "fake/opus").input).toEqual(["text"]);
@@ -755,7 +776,7 @@ describe("ACP provider config and prompt", () => {
     try {
       writeFileSync(path, JSON.stringify({ auto: { claude: true, codex: true } }));
       const auto = __testing.readAgents(path);
-      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, persistentSession: true, tokenUsage: true });
+      expect(auto.find(agent => agent.id === "claude")?.capabilities).toEqual({ limitRecognition: true, persistentSession: true, tokenUsage: true, bareModelImageInput: true });
       expect(auto.find(agent => agent.id === "codex")?.capabilities).toBeUndefined();
       writeFileSync(path, JSON.stringify({ agents: [
         { id: "claude", command: "custom-claude-acp" },
@@ -763,7 +784,7 @@ describe("ACP provider config and prompt", () => {
         { id: "constructor", command: "agent" },
       ] }));
       const configured = __testing.readAgents(path);
-      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, persistentSession: true, tokenUsage: true }, undefined, undefined]);
+      expect(configured.map(agent => agent.capabilities)).toEqual([{ limitRecognition: true, persistentSession: true, tokenUsage: true, bareModelImageInput: true }, undefined, undefined]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
