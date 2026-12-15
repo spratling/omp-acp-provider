@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Flag, is } from "@oh-my-pi/pi-ai/error";
-import { kiroHomeDirectory, kiroHomeRejection } from "../src/config";
+import { kiroHomeDirectory, kiroHomeRejection, type AgentConfig } from "../src/config";
 import { agentEnvironment } from "../src/agent-process";
-import { applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits, kiroModeOption, kiroProfile, lockKiroMode, ModeLockError, removeLegacyKiroAgentFile, resetLegacyCheck } from "../src/kiro";
+import { profileFor } from "../src/agent-profile";
+import {
+  applyKiroLimit, classifyKiroFailure, ensureKiroAgentFile, kiroAgentDefinition, isKiroCompaction, kiroContextPercent, kiroSessionCredits,
+  kiroModeOption, kiroProfile, lockKiroMode, ModeLockError, readAgentVersion, removeLegacyKiroAgentFile, resetAgentVersionCache, resetLegacyCheck,
+} from "../src/kiro";
 
 describe("the Kiro agent file", () => {
   const withDir = (run: (dir: string) => void) => {
@@ -154,6 +158,65 @@ describe("Kiro's persistent-session profile", () => {
     const [first] = kiroProfile.seedBlocks("RULES", [{ role: "user", content: "hi", timestamp: 1 }]);
     expect(first).toEqual({ type: "text", text: "Instructions from the application you are running inside (OMP, a coding-agent host):\n\nRULES" });
     expect(kiroProfile.inputDuringHold).toBe("reseed");
+  });
+
+  test("names the OMP tool of a bridged call by its title only", () => {
+    expect(kiroProfile.bridgeToolName(call({ title: "@omp-native-tools/read" }))).toBe("read");
+    expect(kiroProfile.bridgeToolName(call({ title: "Tool Load", rawInput: { id: "tool::omp-native-tools::read" } }))).toBeNull();
+    expect(kiroProfile.bridgeToolName(call({ title: "shell" }))).toBeNull();
+    expect(kiroProfile.bridgeToolName(call({ title: "Reading", _meta: { kiro: { serverName: "omp-native-tools" } } }))).toBeNull();
+    expect(kiroProfile.bridgeToolName(call({ title: "@omp-native-tools/" }))).toBeNull();
+  });
+
+  const kiroAgent = (fields: Partial<AgentConfig> = {}): AgentConfig => ({
+    id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: [], env: {}, contextWindow: 200_000, maxTokens: 32_000, modelOverrides: {},
+    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true },
+    ...fields,
+  });
+
+  test("profileFor gives Kiro's profile unless inputHandover is false, which restarts instead", () => {
+    expect(profileFor(kiroAgent({ inputHandover: true }))).toBe(kiroProfile);
+    expect(profileFor(kiroAgent())).toBe(kiroProfile);
+    const off = profileFor(kiroAgent({ inputHandover: false }));
+    expect(off).not.toBe(kiroProfile);
+    expect(off.inputDuringHold).toBe("reseed");
+    expect({ ...off, inputDuringHold: kiroProfile.inputDuringHold }).toEqual({ ...kiroProfile });
+  });
+
+  describe("reading kiro-cli's version", () => {
+    const withStub = async (body: string, run: (agent: AgentConfig, dir: string) => Promise<void>) => {
+      const dir = mkdtempSync(join(tmpdir(), "kiro-version-"));
+      const command = join(dir, "kiro-cli");
+      writeFileSync(command, `#!/bin/sh\n${body}\n`);
+      chmodSync(command, 0o755);
+      resetAgentVersionCache();
+      try { await run(kiroAgent({ command }), dir); } finally {
+        resetAgentVersionCache();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    test("returns the first line of the output", () => withStub('echo "kiro-cli 3.10.2"; echo second', async agent => {
+      expect(await readAgentVersion(agent)).toBe("kiro-cli 3.10.2");
+    }));
+
+    test("returns undefined on a non-zero exit or a missing command", () => withStub('echo "kiro-cli 3.10.2"; exit 3', async agent => {
+      expect(await readAgentVersion(agent)).toBeUndefined();
+      expect(await readAgentVersion(kiroAgent({ command: join(tmpdir(), "no-such-kiro-cli") }))).toBeUndefined();
+    }));
+
+    test("gives up at the timeout", () => withStub("exec sleep 5", async agent => {
+      const started = Date.now();
+      expect(await readAgentVersion(agent, 100)).toBeUndefined();
+      expect(Date.now() - started).toBeLessThan(1000);
+    }));
+
+    test("the profile reads each command once, failures included", () => withStub('echo run >> "$(dirname "$0")/runs"; exit 1', async (agent, dir) => {
+      expect(await kiroProfile.agentVersion!(agent)).toBeUndefined();
+      expect(await kiroProfile.agentVersion!(agent)).toBeUndefined();
+      const runs = join(dir, "runs");
+      expect(existsSync(runs) ? readFileSync(runs, "utf8").trim().split("\n") : []).toEqual(["run"]);
+    }));
   });
 });
 

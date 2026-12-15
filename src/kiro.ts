@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { classifyMessage } from "@oh-my-pi/pi-ai/error";
 import * as acp from "@agentclientprotocol/sdk";
 import type { AgentProfile } from "./agent-profile";
-import { BRIDGE_SERVER_NAME, KIRO_BRIDGE_TITLE_PREFIX } from "./agent-process";
+import { agentEnvironment, BRIDGE_SERVER_NAME, KIRO_BRIDGE_TITLE_PREFIX } from "./agent-process";
 import { kiroHomeDirectory, type AgentConfig } from "./config";
 import type { SessionLog } from "./session-log";
 import { replayBlocks } from "./prompt-render";
@@ -264,10 +264,73 @@ export function kiroSessionCredits(update: unknown): number | undefined {
 
 type KiroToolUpdate = { title?: string | null; rawInput?: unknown; _meta?: { kiro?: { serverName?: unknown } } };
 
+/** How long reading kiro-cli's version may take. */
+export const AGENT_VERSION_TIMEOUT_MS = 2000;
+const AGENT_VERSION_MAX_CHARS = 200;
+
+/**
+ * Runs `<command> --version` with the agent's environment and returns the trimmed first line of its output, or
+ * undefined on any failure, a non-zero exit, or the timeout. At the timeout it kills the process and returns without
+ * waiting for its output to close, since a process the command started can hold the pipe open.
+ */
+export async function readAgentVersion(agent: AgentConfig, timeoutMs = AGENT_VERSION_TIMEOUT_MS): Promise<string | undefined> {
+  let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    child = Bun.spawn([agent.command, "--version"], { env: agentEnvironment(agent), stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    const output = child.stdout;
+    const exited = child.exited;
+    const read = (async () => {
+      const reader = output.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      while (text.length < AGENT_VERSION_MAX_CHARS) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      void reader.cancel().catch(() => {});
+      return (await exited) === 0 ? text.slice(0, AGENT_VERSION_MAX_CHARS) : undefined;
+    })();
+    read.catch(() => {});
+    const timedOut = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+      timer.unref?.();
+    });
+    const text = await Promise.race([read, timedOut]);
+    const line = text?.trim().split("\n")[0]?.trim();
+    return line ? line : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    if (child && child.exitCode === null) child.kill();
+  }
+}
+
+/** Versions read per command path, failures included, so each command is read once per plugin load. */
+const agentVersions = new Map<string, Promise<string | undefined>>();
+
+/** Forgets the versions read, for tests. */
+export function resetAgentVersionCache(): void {
+  agentVersions.clear();
+}
+
+function cachedAgentVersion(agent: AgentConfig): Promise<string | undefined> {
+  let version = agentVersions.get(agent.command);
+  if (!version) {
+    version = readAgentVersion(agent);
+    agentVersions.set(agent.command, version);
+  }
+  return version;
+}
+
 /**
  * Kiro (`kiro-cli acp --agent-engine=v3`) on the persistent path: the hold bridge in ACP `mcpServers`, the session
- * locked to the agent `omp-acp-provider`, OMP's system prompt at the head of the seed, and a reseed for input
- * during a held call, because a second `session/prompt` cancels Kiro's run (decision D1).
+ * locked to the agent `omp-acp-provider`, OMP's system prompt at the head of the seed, and input during a held call
+ * handed over in the same session (decision H1 in `plans/kiro-steering-handover-design.md`): answer the call, wait for
+ * Kiro's terminal update for it, cancel Kiro's step, then send the input. With `inputHandover: false`, `profileFor`
+ * gives a copy that restarts instead.
  */
 export const kiroProfile: AgentProfile = {
   prepare: ({ agent, log }) => prepareKiroHome(agent, log),
@@ -290,7 +353,14 @@ export const kiroProfile: AgentProfile = {
     const id = (rawInput as { id?: unknown } | undefined)?.id;
     return typeof id === "string" && id.startsWith(`tool::${BRIDGE_SERVER_NAME}::`);
   },
+  bridgeToolName: update => {
+    const title = (update as KiroToolUpdate).title ?? "";
+    return title.startsWith(KIRO_BRIDGE_TITLE_PREFIX) && title.length > KIRO_BRIDGE_TITLE_PREFIX.length
+      ? title.slice(KIRO_BRIDGE_TITLE_PREFIX.length)
+      : null;
+  },
   inputDuringHold: "reseed",
+  agentVersion: agent => cachedAgentVersion(agent),
   onSessionInfo: (update, state) => {
     const percent = kiroContextPercent(update);
     if (percent === undefined) return state;

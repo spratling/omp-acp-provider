@@ -944,6 +944,27 @@ describe("ACP provider config and prompt", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("reads inputHandover for kiro only, default true", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    const load = (config: unknown) => {
+      writeFileSync(path, JSON.stringify(config));
+      return __testing.readAgents(path);
+    };
+    try {
+      expect(load({ auto: { kiro: true } })[0]?.inputHandover).toBe(true);
+      expect(load({ agents: [{ id: "kiro" }] })[0]?.inputHandover).toBe(true);
+      expect(load({ agents: [{ id: "kiro", inputHandover: false }] })[0]?.inputHandover).toBe(false);
+      expect(load({ auto: { kiro: true }, agents: [{ id: "kiro", inputHandover: false }] })[0]?.inputHandover).toBe(false);
+      expect(load({ auto: { claude: true } })[0]?.inputHandover).toBeUndefined();
+      for (const entry of [{ id: "claude", inputHandover: true }, { id: "custom", command: "agent", inputHandover: false }]) {
+        expect(() => load({ agents: [entry] }))
+          .toThrow(`agents[0].inputHandover is only supported for agents with Kiro persistent sessions (kiro)`);
+      }
+      expect(() => load({ agents: [{ id: "kiro", inputHandover: "no" }] })).toThrow("agents[0].inputHandover must be a boolean");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("an agents[] entry with a preset's id starts from the preset, with or without auto", () => {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const path = join(dir, "config.json");

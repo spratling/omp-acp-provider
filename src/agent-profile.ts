@@ -10,7 +10,7 @@ import type { HoldToolBridge } from "./tool-bridge";
 /** Kiro's context percentage as the host keeps it between updates. */
 export type ContextPercentState = { percent?: number; compacted: boolean };
 
-type ToolCallUpdate = acp.ToolCall | acp.ToolCallUpdate;
+export type ToolCallUpdate = acp.ToolCall | acp.ToolCallUpdate;
 
 /**
  * What differs between agents on the persistent path. The host keeps everything else: the ledger, the request
@@ -43,10 +43,19 @@ export type AgentProfile = {
   /** Whether a `tool_call` update is a bridged OMP call; otherwise `builtin-tool-seen` is logged. */
   isBridgeCall(update: ToolCallUpdate): boolean;
   /**
-   * New input while a call is held. "prompt": answer the held call, then send the input as a second prompt.
-   * "reseed": reseed with `input-during-hold`.
+   * The OMP tool name of a bridged ACP tool call, or null when the update is not one (Kiro's "Tool Load", or a call
+   * announced only by its server name). Unlike `toolName`, which names any tool for the log, this is for matching an
+   * ACP tool call to the held MCP call. Claude's profile always returns null.
    */
-  inputDuringHold: "prompt" | "reseed";
+  bridgeToolName(update: ToolCallUpdate): string | null;
+  /**
+   * New input while a call is held. "prompt": answer the held call, then send the input as a second prompt at once
+   * (Claude). "reseed": reseed with `input-during-hold`. "handover": answer the held call, wait for the agent's
+   * terminal update for it, cancel the agent's step, then send the input in the same session (Kiro, decision H1).
+   */
+  inputDuringHold: "prompt" | "reseed" | "handover";
+  /** Reads the agent's version when ACP `initialize` reports none; undefined when it can't be read. */
+  agentVersion?(agent: AgentConfig): Promise<string | undefined>;
   /**
    * Reads Kiro's context percentage and detects a Kiro compaction; the host keeps the returned state. With it, the
    * host reports `contextTokens` scaled from the percentage instead of `usage_update`. Not used by Claude.
@@ -95,10 +104,15 @@ export const claudeProfile: AgentProfile = {
   seedBlocks: (_systemPrompt, messages) => replayBlocks(messages as Parameters<typeof replayBlocks>[0]),
   toolName: claudeToolName,
   isBridgeCall: update => (claudeToolName(update) ?? "").startsWith(BRIDGE_TOOL_TITLE_PREFIX),
+  bridgeToolName: () => null,
   inputDuringHold: "prompt",
 };
 
-/** The profile for an agent on the persistent path: Kiro's for agents with `kiroAgentMode`, otherwise Claude's. */
+/**
+ * The profile for an agent on the persistent path: Kiro's for agents with `kiroAgentMode`, otherwise Claude's. With
+ * `inputHandover: false`, Kiro's profile restarts on input during a held call instead of handing it over.
+ */
 export function profileFor(agent: AgentConfig): AgentProfile {
-  return agent.capabilities?.kiroAgentMode ? kiroProfile : claudeProfile;
+  if (!agent.capabilities?.kiroAgentMode) return claudeProfile;
+  return agent.inputHandover === false ? { ...kiroProfile, inputDuringHold: "reseed" } : kiroProfile;
 }

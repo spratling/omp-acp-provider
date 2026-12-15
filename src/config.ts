@@ -56,6 +56,11 @@ export type AgentConfig = {
   holdLimitMs?: number;
   /** How long an idle persistent session stays open. Set only for agents with `persistentSession`. */
   idleTimeoutMs?: number;
+  /**
+   * Kiro only. On input during a held call, hand it over in the same session instead of restarting. Default true.
+   * Set only for agents with both `kiroAgentMode` and `persistentSession`.
+   */
+  inputHandover?: boolean;
 };
 
 export type Model = {
@@ -229,7 +234,13 @@ function presetAgent(preset: (typeof AUTO_AGENT_PRESETS)[string]): AgentConfig {
     ...(preset.capabilities?.persistentSession
       ? { persistentSession: true, holdLimitMs: DEFAULT_HOLD_LIMIT_MS, idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS }
       : {}),
+    ...(handsOverInput(preset.capabilities) ? { inputHandover: true } : {}),
   };
+}
+
+/** Whether a preset takes `inputHandover`: Kiro's persistent sessions. */
+function handsOverInput(capabilities: PresetCapabilities | undefined): boolean {
+  return capabilities?.kiroAgentMode === true && capabilities.persistentSession === true;
 }
 
 export function presetFor(id: string): (typeof AUTO_AGENT_PRESETS)[string] | undefined {
@@ -296,6 +307,15 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
     if (entry.persistentSession !== undefined && typeof entry.persistentSession !== "boolean") {
       throw new Error(`${label}.persistentSession must be a boolean`);
     }
+    if (entry.inputHandover !== undefined && !handsOverInput(presetCapabilities)) {
+      throw new Error(`${label}.inputHandover is only supported for agents with Kiro persistent sessions (kiro)`);
+    }
+    if (entry.inputHandover !== undefined && typeof entry.inputHandover !== "boolean") {
+      throw new Error(`${label}.inputHandover must be a boolean`);
+    }
+    const inputHandover = handsOverInput(presetCapabilities)
+      ? (entry.inputHandover as boolean | undefined) ?? previous?.inputHandover ?? true
+      : undefined;
     const holdLimitMs = presetCapabilities?.persistentSession
       ? positiveInteger(entry.holdLimitMs, previous?.holdLimitMs ?? DEFAULT_HOLD_LIMIT_MS, `${label}.holdLimitMs`)
       : undefined;
@@ -324,6 +344,7 @@ export function readAgents(path = resolve(agentDirectory(), "acp-provider.json")
       ...(preset?.unsetEnv ? { unsetEnv: [...preset.unsetEnv] } : {}),
       ...(weeklyStopThresholdMs === undefined ? {} : { weeklyStopThresholdMs }),
       ...(persistentSession === undefined ? {} : { persistentSession, holdLimitMs, idleTimeoutMs }),
+      ...(inputHandover === undefined ? {} : { inputHandover }),
       ...(typeof metadataProvider === "string" ? { metadataProvider } : {}),
     });
   }
