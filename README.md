@@ -86,10 +86,12 @@ Entries in `agents` take these keys:
 | `persistentSession` | `true` | `claude` and `kiro` only. Keep one agent session open per OMP session; `false` runs every request one-shot. See "Claude: persistent sessions" and "Kiro: persistent sessions". |
 | `holdLimitMs` | `3300000` (55 min) | `claude` and `kiro` only. How long a tool call may run while the session waits for it. Minimum `60000`. |
 | `idleTimeoutMs` | `3600000` (60 min) | `claude` and `kiro` only. How long an idle persistent session stays open. |
+| `inputHandover` | `true` | `kiro` only. On input during a held call, hand it over in the same session instead of restarting. See "Kiro: persistent sessions". |
 
 An entry whose `id` matches a preset inherits the preset's command, arguments and Claude-specific behavior, with or without
 `auto`, so `{ "id": "claude", "persistentSession": false }` is enough to turn persistent sessions off.
-`weeklyStopThresholdMs` is rejected on any agent but `claude`, and the last three keys on any agent but `claude` and `kiro`.
+`weeklyStopThresholdMs` is rejected on any agent but `claude`; `persistentSession`, `holdLimitMs` and `idleTimeoutMs` on any
+agent but `claude` and `kiro`; and `inputHandover` on any agent but `kiro`.
 
 `command` and `args` are started without a shell. The ACP child inherits OMP's environment, and `env` overrides variables.
 Each agent registers under its own OMP API name, `omp-acp-agent-<id>`, which shows in OMP's session records. (Upstream used one
@@ -333,11 +335,22 @@ stalls), with these differences:
   before anything is sent), sets the model, then sends the conversation once. OMP's system prompt goes at the head of that
   first message, after Kiro's own prompt, which can't be replaced.
 - **Steering versus follow-up messages.** A message you send while a tool is running (a steering message) arrives with the
-  tool's result. Kiro cancels a run when a second prompt arrives, so the plugin instead starts a new session and replays the
-  whole conversation, with the result and your message at the end, and shows: "Kiro: a message sent while a tool was running
-  restarted the session and replayed the whole conversation (context 42% full). To avoid the replay, send it as a follow-up
-  (Ctrl+Q), which waits until Kiro finishes." A follow-up message waits for Kiro's turn to end and continues the session
-  without a replay. (Ctrl+Q is OMP's default for `app.message.followUp`; the notice says Ctrl+Q even if you remapped it.)
+  tool's result, as does an advisor's input. The plugin hands it over in the same session:
+  1. it answers the tool call;
+  2. Kiro confirms the tool's result;
+  3. the plugin cancels Kiro's current step, dropping anything Kiro wrote after the result and refusing any tool call Kiro
+     started;
+  4. it sends the message.
+
+  `handover.firstStopReason: "cancelled"` in the log is the normal shape of this. A follow-up message (Ctrl+Q) waits for
+  Kiro's turn to end instead. The plugin still restarts the session and replays the whole conversation, with the result and
+  the message at the end, when sibling tool calls are still queued, when Kiro doesn't confirm the result within 5 seconds, when
+  Kiro refuses the message, and with `"inputHandover": false` on the `kiro` entry. Only then it shows: "Kiro: new input arrived
+  while a tool was running and the session had to restart, replaying the whole conversation (context 42% full; reason:
+  handover-timeout). For messages you type, a follow-up (Ctrl+Q) waits until Kiro finishes and avoids this." (Ctrl+Q is
+  OMP's default for `app.message.followUp`; the notice says Ctrl+Q even if you remapped it.)
+- **Advisor.** With a Kiro model as the advisor, each `advise` call is handed over in the same session (see Steering versus
+  follow-up messages).
 - **Hold limit.** 55 minutes (`holdLimitMs`'s default) is the longest hold tested with Kiro. Longer values aren't refused.
 - **Usage limits** are recognized on this path too, as described in "Kiro as the fallback".
 - **Large tool results.** Kiro trims any tool result over 30,000 characters to its beginning and end, and the model doesn't see
@@ -351,10 +364,15 @@ stalls), with these differences:
 - **If Kiro compacts anyway.** A drop from at least half full to half that or less is taken as a Kiro compaction, logged as
   `kiro-compacted`. The plugin then reports a full context, so OMP compacts at its next check, and when OMP's compacted history
   arrives it starts a new session (`agent-compacted`) instead of replaying the history Kiro had already summarized.
+- **After a kiro-cli upgrade.** From a checkout of this repository,
+  `bun plans/kiro-probe/handover-k10.ts --reps 3 --arms explicit` runs three handovers against the `kiro-cli` on PATH (about
+  0.03 credits). It overwrites `plans/kiro-probe/handover-k10-run.txt`. If the handover stops working, set
+  `"inputHandover": false` on the `kiro` entry.
 
 **Rolling back.** A plugin version from before Kiro's persistent sessions runs Kiro one-shot, and Claude one-shot unless its
 entry sets `persistentSession: true`. If you set `persistentSession` on `kiro`, that version rejects the key and doesn't load at
-all, Claude included: remove the key before going back.
+all, Claude included: remove the key before going back. 0.4.0 ignores `inputHandover` and restarts on input during a held
+call, as before.
 
 ## Claude: OMP features that send extra requests
 
@@ -393,6 +411,20 @@ is a side request), never prompt text: it shows why a persistent session reseede
 `images` line with the count, the path (`one-shot` or `persistent`), the model and whether the images were forwarded (`false`
 when the agent doesn't report image support). The logs contain error texts and stderr;
 check them before sharing.
+
+Reseeds caused by input during a held call log the reason `input-with-siblings` (sibling calls were queued, any agent),
+`handover-timeout` and `handover-refused` (Kiro's handover failed; `handover-refused` also covers Claude's refusal), or
+`input-during-hold` (`inputHandover: false`). Kiro's handover writes:
+
+- `handover`, one per attempt, with its `outcome` (`sent`, `run-ended`, `timeout`, `refused`, `first-failed` or
+  `aborted`), the ACP `toolCallId`, `terminalStatus`, `terminalMs`, `sendMs`, `firstStopReason`, the dropped text and
+  thinking lengths, `refusedCalls` and `agentVersion`;
+- `handover-tool-update`, one per tool-call update while the handover waits;
+- `call-superseded`, one per tool call refused during the handover;
+- `cancel` with `handover: true` when it cancels Kiro's step.
+
+`hold-start` carries the ACP `toolCallId` the plugin matched to the held call. kiro-cli reports no version over ACP, so the
+plugin runs `kiro-cli --version` once and logs `agent-version` with `source: "cli"`, where `agent` is the config id.
 
 ## Verification
 

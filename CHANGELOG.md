@@ -3,6 +3,27 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## 0.5.0 - Unreleased
+
+### Added
+
+- `inputHandover` on the `kiro` entry (default `true`): `false` restarts on input during a held call, as 0.4.0 does.
+- Log events for Kiro's handover: `handover` (one per attempt, with its outcome and timings), `handover-tool-update`,
+  `call-superseded`, and `agent-version` with `source: "cli"` (kiro-cli's version, read once with `kiro-cli --version`).
+  `hold-start` carries the ACP `toolCallId` matched to the held call.
+
+### Changed
+
+- Kiro: input that arrives with a held call's result (a steering message, or an advisor's next batch after `advise`) is
+  handed over in the same session instead of restarting it. The plugin answers the call, waits for Kiro to confirm the
+  result, cancels Kiro's step and sends the input. Anything Kiro writes in between is dropped, and any tool call it starts is
+  refused as superseded.
+- New restart reasons: `handover-timeout` (Kiro didn't confirm within 5 seconds), `handover-refused` and
+  `input-with-siblings`. Claude's sibling and refusal restarts now log `input-with-siblings` and `handover-refused`;
+  `input-during-hold` remains for `inputHandover: false`.
+- Kiro's restart notice no longer says the user sent the message, names the reason, and shows only on a restart.
+- Rolling back: 0.4.0 ignores `inputHandover` and restarts; versions before Kiro persistent sessions run Kiro one-shot.
+
 ## 0.4.0 - 2026-12-14
 
 ### Added
