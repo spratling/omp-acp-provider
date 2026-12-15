@@ -4,7 +4,7 @@ import type { Message, Model as OmpModel, ProviderSessionState, Tool as OmpTool,
 import {
   AgentRunError, allowBridgePermission, startAgent, type AgentProcess,
 } from "./agent-process";
-import { profileFor, type AgentProfile, type ContextPercentState } from "./agent-profile";
+import { profileFor, type AgentProfile, type ContextPercentState, type ToolCallUpdate } from "./agent-profile";
 import type { AssistantWriter } from "./assistant-writer";
 import type { AgentConfig } from "./config";
 import { classifyFinalText, LimitReplyError } from "./limit-classifier";
@@ -27,12 +27,27 @@ function toolResultChars(content: readonly unknown[] | string): number {
   return chars;
 }
 
+/** JSON with object keys sorted at every level, so equal arguments compare equal whatever their key order. */
+function argsKeyOf(value: unknown): string {
+  const sorted = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sorted);
+    if (typeof item !== "object" || item === null) return item;
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, sorted((item as Record<string, unknown>)[key])]));
+  };
+  return JSON.stringify(sorted(value ?? {}));
+}
+
+const isTerminalStatus = (status: string | null | undefined) => status === "completed" || status === "failed";
+
 /** A host that has served only one request closes after this long idle. */
 export const FIRST_REQUEST_IDLE_MS = 5 * 60 * 1000;
 /** At most this many live hosts per agent. */
 export const MAX_LIVE_HOSTS_PER_AGENT = 2;
 /** How long an abort waits for the run to stop before stopping the process. */
 export const CANCEL_WAIT_MS = 5000;
+/** How long a Kiro handover may take from the answer to sending the input before it restarts with `handover-timeout`. */
+export const HANDOVER_TIMEOUT_MS = 5000;
+export const SUPERSEDED_ERROR = "Superseded: new input arrived while this step was running.";
 
 export const OVERLAP_ERROR = "ACP provider: another request for this OMP session is still running";
 export const CLOSED_ERROR = "ACP provider: session closed";
@@ -68,6 +83,8 @@ export type SessionHostOptions = {
   profile?: AgentProfile;
   /** Called on every reseed, with the agent's last context percentage in the session being replaced, if any. */
   onReseed?: (reason: ReseedReason, contextPercent: number | undefined) => void;
+  /** The handover's limit, `HANDOVER_TIMEOUT_MS` by default. For tests. */
+  handoverTimeoutMs?: number;
 };
 
 type Outcome =
@@ -84,6 +101,38 @@ type CurrentStep = {
 
 type ActiveSession = Awaited<ReturnType<acp.SessionBuilder["start"]>>;
 
+/** A bridged ACP tool call, by `toolCallId`, as Kiro's updates describe it. */
+type BridgedCall = { name: string; argsKey: string; status?: string; seq: number };
+
+type HandoverOutcome = "sent" | "run-ended" | "timeout" | "refused" | "first-failed" | "aborted";
+
+/**
+ * A Kiro handover in progress: the held call was answered, and the input waits until Kiro confirms the call and its
+ * step stops. See Technical Plan section 3 of `plans/kiro-steering-handover-design.md`.
+ */
+type HandoverRecord = {
+  generation: number;
+  ompToolCallId: string | undefined;
+  tool: string;
+  /** The matched ACP id, or null when no ACP tool call matched. */
+  toolCallId: string | null;
+  phase: "awaiting-terminal" | "cancelling" | "sent";
+  input: PromptBlock[];
+  answeredAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  terminalStatus: string | null;
+  terminalMs: number | null;
+  sendMs: number | null;
+  firstStopReason: string | null;
+  droppedTextChars: number;
+  droppedThinkingChars: number;
+  refusedCalls: number;
+  /** Tool-call ids seen before the input was sent: their late updates don't count as the input prompt starting. */
+  idsBeforeSend: Set<string>;
+  /** Set when the input is sent; written when the record finishes. */
+  outcome?: "sent" | "run-ended";
+};
+
 const ZERO_COUNTS = { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 };
 
 function selectedModelOf(agent: AgentConfig, modelId: string): string | undefined {
@@ -93,7 +142,8 @@ function selectedModelOf(agent: AgentConfig, modelId: string): string | undefine
 /**
  * One persistent ACP session for one OMP session and agent: its agent process, ACP session,
  * hold-mode tool bridge and ledger. What differs between agents is in its `AgentProfile`.
- * See "Stage 3: Persistent sessions" in the design.
+ * See "Stage 3: Persistent sessions" in the design. Input during a held call is handed over in the same session:
+ * Claude's at once, as a second prompt (`#handoverPending`); Kiro's through the sequence of decision H1 (`#handover`).
  */
 export class SessionHost implements ProviderSessionState {
   readonly sessionId: string;
@@ -129,7 +179,15 @@ export class SessionHost implements ProviderSessionState {
   /** The model option's value when the session was created: the agent's default, which the bare model returns to. */
   #defaultModel: string | undefined;
   #outstanding = 0;
+  /** Claude's handover: input was sent as a second prompt while the held call's run went on. */
   #handoverPending = false;
+  /** Kiro's handover, from the answer to the input prompt's first output. */
+  #handover?: HandoverRecord;
+  /** Bridged ACP tool calls of the current run, for matching the held call. */
+  #bridgedCalls = new Map<string, BridgedCall>();
+  #bridgedSeq = 0;
+  #agentVersionRequested = false;
+  #agentVersion?: string;
   #runUsage: Record<string, number> | undefined;
   #runIdle?: ReturnType<typeof Promise.withResolvers<void>>;
   #held?: { call: HeldCall; ompId?: string };
@@ -233,7 +291,7 @@ export class SessionHost implements ProviderSessionState {
       this.#reportContext(writer.message.usage, model);
       writer.toolCall({ name: outcome.call.name, arguments: outcome.call.arguments }, ompId);
       recordStep(this.ledger, messages, writer.message as Message, ompId);
-      this.#options.log.write("hold-start", { tool: outcome.call.name, ompToolCallId: ompId });
+      this.#options.log.write("hold-start", { tool: outcome.call.name, ompToolCallId: ompId, toolCallId: this.#matchHeld(outcome.call) });
       writer.finish("toolUse");
       result = { kind: "done" };
     } else if (outcome.kind === "end") {
@@ -285,12 +343,19 @@ export class SessionHost implements ProviderSessionState {
       await this.#reseed("result-too-large", model, context, messages, selected);
       return;
     }
-    if (plan.toolResult && plan.input.length > 0 && (this.#queue.length > 0 || this.#profile.inputDuringHold === "reseed")) {
+    const withInput = plan.toolResult !== undefined && plan.input.length > 0;
+    if (withInput && this.#queue.length > 0) {
+      await this.#reseed("input-with-siblings", model, context, messages, selected);
+      return;
+    }
+    if (withInput && this.#profile.inputDuringHold === "reseed") {
       await this.#reseed("input-during-hold", model, context, messages, selected);
       return;
     }
+    const handover = withInput && this.#profile.inputDuringHold === "handover";
     this.#options.log.write("plan", {
       kind: "resume", toolResult: plan.toolResult !== undefined, inputs: plan.input.length, queued: this.#queue.length,
+      ...(handover ? { handover: true } : {}),
     });
     this.#flushBuffer();
     if (plan.toolResult && held) {
@@ -299,6 +364,10 @@ export class SessionHost implements ProviderSessionState {
       this.#held = undefined;
       this.#options.log.write("hold-end", { tool: held.call.name, ompToolCallId: held.ompId, isError: plan.toolResult.isError });
       if (plan.input.length > 0) {
+        if (handover) {
+          this.#startHandover(held, inputPromptBlocks(plan.input));
+          return;
+        }
         this.#handoverPending = true;
         this.#sendPrompt(inputPromptBlocks(plan.input));
         return;
@@ -385,6 +454,14 @@ export class SessionHost implements ProviderSessionState {
       this.#options.log.write("process-start", { pid: agentProcess.pid ?? null });
       if (agentProcess.agentInfo) {
         this.#options.log.write("agent-version", { name: agentProcess.agentInfo.name, version: agentProcess.agentInfo.version });
+      } else if (!this.#agentVersionRequested && this.#profile.agentVersion) {
+        // kiro-cli sends no agentInfo; its version is read once per host, without holding up the session.
+        this.#agentVersionRequested = true;
+        void this.#profile.agentVersion(this.#options.agent).then(version => {
+          if (typeof version !== "string") return;
+          this.#agentVersion = version;
+          this.#options.log.write("agent-version", { agent: this.#options.agent.id, version, source: "cli" });
+        }).catch(() => undefined);
       }
       void agentProcess.exited.then(exit => this.#onExit(generation, exit));
       const builder = agentProcess.connection.agent.buildSession({
@@ -478,11 +555,27 @@ export class SessionHost implements ProviderSessionState {
   #runEnded(): void {
     this.#outstanding = 0;
     this.#handoverPending = false;
+    this.#bridgedCalls.clear();
     this.#runIdle?.resolve();
     this.#runIdle = undefined;
   }
 
   #onPromptStopped(response: acp.PromptResponse): void {
+    const handover = this.#handover;
+    if (handover && handover.phase !== "sent" && !this.#aborting && handover.generation === this.#generation) {
+      // Kiro's step stopped, after the cancel or on its own: send the input in the same session. The run goes on.
+      this.#outstanding = Math.max(0, this.#outstanding - 1);
+      this.#addRunUsage((response as { usage?: unknown }).usage);
+      handover.firstStopReason = response.stopReason;
+      handover.sendMs = Date.now() - handover.answeredAt;
+      handover.outcome = handover.phase === "cancelling" ? "sent" : "run-ended";
+      clearTimeout(handover.timer);
+      handover.phase = "sent";
+      if (handover.toolCallId) this.#bridgedCalls.delete(handover.toolCallId);
+      this.#sendPrompt(handover.input);
+      return;
+    }
+    this.#finishHandover();
     this.#outstanding = Math.max(0, this.#outstanding - 1);
     this.#addRunUsage((response as { usage?: unknown }).usage);
     if (this.#outstanding > 0) {
@@ -504,12 +597,21 @@ export class SessionHost implements ProviderSessionState {
   }
 
   #onPromptFailed(error: unknown): void {
+    const handover = this.#handover;
+    if (handover && !this.#aborting && handover.generation === this.#generation) {
+      // Kiro refused the input, or its first prompt failed instead of stopping: restart with the result and the input.
+      this.#dropHandover(handover.phase === "sent" ? "refused" : "first-failed");
+      this.#outstanding = 0;
+      this.#options.log.write("handover-refused", { error: error instanceof Error ? error.message : String(error) });
+      this.#current?.resolve({ kind: "reseed", reason: "handover-refused" });
+      return;
+    }
     if (this.#outstanding > 1 && this.#handoverPending) {
-      // The agent refused input sent during a held call's run.
+      // The agent refused input sent during a held call's run (Claude's handover).
       this.#outstanding -= 1;
       this.#handoverPending = false;
       this.#options.log.write("handover-refused", { error: error instanceof Error ? error.message : String(error) });
-      this.#current?.resolve({ kind: "reseed", reason: "input-during-hold" });
+      this.#current?.resolve({ kind: "reseed", reason: "handover-refused" });
       return;
     }
     this.#outstanding = Math.max(0, this.#outstanding - 1);
@@ -539,6 +641,7 @@ export class SessionHost implements ProviderSessionState {
         return;
       case "tool_call":
       case "tool_call_update": {
+        this.#trackToolCall(update);
         if (this.#profile.isBridgeCall(update)) return;
         if (update.sessionUpdate === "tool_call") {
           this.#options.log.write("builtin-tool-seen", { title: update.title ?? null, toolName: this.#profile.toolName(update) });
@@ -569,6 +672,109 @@ export class SessionHost implements ProviderSessionState {
   }
 
   /**
+   * The ACP tool call that is the held MCP call: among bridged calls with its name that are not terminal, the oldest
+   * with equal arguments, else the only one with the name; otherwise null.
+   */
+  #matchHeld(call: HeldCall): string | null {
+    const candidates = [...this.#bridgedCalls].filter(([, entry]) => entry.name === call.name && !isTerminalStatus(entry.status))
+      .sort(([, a], [, b]) => a.seq - b.seq);
+    const argsKey = argsKeyOf(call.arguments);
+    const same = candidates.find(([, entry]) => entry.argsKey === argsKey);
+    if (same) return same[0];
+    return candidates.length === 1 ? candidates[0]![0] : null;
+  }
+
+  /** Kiro: the held call was just answered; waits for its terminal update, then cancels Kiro's step (decision H1). */
+  #startHandover(held: { call: HeldCall; ompId?: string }, input: PromptBlock[]): void {
+    this.#dropHandover("aborted");
+    const handover: HandoverRecord = {
+      generation: this.#generation, ompToolCallId: held.ompId, tool: held.call.name, toolCallId: this.#matchHeld(held.call),
+      phase: "awaiting-terminal", input, answeredAt: Date.now(),
+      terminalStatus: null, terminalMs: null, sendMs: null, firstStopReason: null,
+      droppedTextChars: 0, droppedThinkingChars: 0, refusedCalls: 0, idsBeforeSend: new Set(),
+    };
+    handover.timer = setTimeout(() => this.#onHandoverTimeout(handover), this.#options.handoverTimeoutMs ?? HANDOVER_TIMEOUT_MS);
+    handover.timer.unref?.();
+    this.#handover = handover;
+  }
+
+  /** Keeps the map of bridged ACP tool calls, and the handover's view of tool-call updates. */
+  #trackToolCall(update: ToolCallUpdate & { sessionUpdate: string }): void {
+    const id = update.toolCallId;
+    const handover = this.#handover;
+    if (handover && handover.phase !== "sent") {
+      this.#options.log.write("handover-tool-update", { toolCallId: id, title: update.title ?? null, status: update.status ?? null });
+      handover.idsBeforeSend.add(id);
+    } else if (handover && id !== handover.toolCallId && !handover.idsBeforeSend.has(id)) {
+      this.#finishHandover();
+    }
+    let entry = this.#bridgedCalls.get(id);
+    const name = this.#profile.bridgeToolName(update);
+    if (!entry && name !== null) {
+      entry = { name, argsKey: argsKeyOf(update.rawInput), seq: ++this.#bridgedSeq };
+      this.#bridgedCalls.set(id, entry);
+    } else if (entry && update.rawInput !== undefined) {
+      entry.argsKey = argsKeyOf(update.rawInput);
+    }
+    if (!entry) return;
+    if (update.status) entry.status = update.status;
+    if (!isTerminalStatus(update.status)) return;
+    this.#onHeldCallTerminal(id, update.status!);
+    const current = this.#handover;
+    if (!(current && current.phase !== "sent" && current.toolCallId === id)) this.#bridgedCalls.delete(id);
+  }
+
+  /** Kiro confirmed the held call's result: cancel its step, so the input can follow in the same session. */
+  #onHeldCallTerminal(toolCallId: string, status: string): void {
+    const handover = this.#handover;
+    if (!handover || handover.phase !== "awaiting-terminal" || handover.generation !== this.#generation
+      || handover.toolCallId !== toolCallId) return;
+    handover.terminalStatus = status;
+    handover.terminalMs = Date.now() - handover.answeredAt;
+    handover.phase = "cancelling";
+    this.#options.log.write("cancel", { handover: true });
+    if (this.#session && this.#process) {
+      void this.#process.connection.agent.notify(acp.methods.agent.session.cancel, { sessionId: this.#session.sessionId }).catch(() => {});
+    }
+  }
+
+  #onHandoverTimeout(handover: HandoverRecord): void {
+    if (this.#handover !== handover || handover.generation !== this.#generation || handover.phase === "sent") return;
+    const current = this.#current;
+    if (!current || current.settled) return;
+    this.#dropHandover("timeout");
+    current.resolve({ kind: "reseed", reason: "handover-timeout" });
+  }
+
+  /** The input prompt produced its first output, stopped or made a call: the handover went through. */
+  #finishHandover(): void {
+    const handover = this.#handover;
+    if (!handover || handover.phase !== "sent") return;
+    this.#writeHandover(handover, handover.outcome ?? "sent");
+    this.#handover = undefined;
+  }
+
+  /** Ends a pending handover; with an outcome, writes its event. Every write ends the record, so it writes once. */
+  #dropHandover(outcome?: HandoverOutcome): void {
+    const handover = this.#handover;
+    if (!handover) return;
+    clearTimeout(handover.timer);
+    if (handover.toolCallId) this.#bridgedCalls.delete(handover.toolCallId);
+    if (outcome) this.#writeHandover(handover, outcome);
+    this.#handover = undefined;
+  }
+
+  #writeHandover(handover: HandoverRecord, outcome: HandoverOutcome): void {
+    this.#options.log.write("handover", {
+      tool: handover.tool, ompToolCallId: handover.ompToolCallId ?? null, toolCallId: handover.toolCallId, outcome,
+      terminalStatus: handover.terminalStatus, terminalMs: handover.terminalMs, sendMs: handover.sendMs,
+      firstStopReason: handover.firstStopReason, droppedTextChars: handover.droppedTextChars,
+      droppedThinkingChars: handover.droppedThinkingChars, refusedCalls: handover.refusedCalls,
+      agentVersion: this.#agentVersion ?? null,
+    });
+  }
+
+  /**
    * Sets `contextTokens` for the step. With a profile that reads a context percentage (Kiro): the full window after a
    * Kiro compaction, so OMP compacts at once; otherwise the percentage scaled to the window; nothing before the first
    * percentage. Otherwise the last `usage_update`.
@@ -590,6 +796,14 @@ export class SessionHost implements ProviderSessionState {
   }
 
   #emit(kind: "text" | "thinking", text: string): void {
+    const handover = this.#handover;
+    if (handover && handover.phase !== "sent") {
+      // Kiro's output after the held call's result and before the cancel never reaches OMP.
+      if (kind === "text") handover.droppedTextChars += text.length;
+      else handover.droppedThinkingChars += text.length;
+      return;
+    }
+    this.#finishHandover();
     if (this.#current && !this.#current.settled) this.#current.writer.append(kind, text);
     else this.#buffer.push({ kind, text });
   }
@@ -605,6 +819,15 @@ export class SessionHost implements ProviderSessionState {
       call.fail(CLOSED_ERROR);
       return;
     }
+    const handover = this.#handover;
+    if (handover && handover.phase !== "sent") {
+      // A call Kiro started after the held call's result: OMP never sees it.
+      handover.refusedCalls += 1;
+      this.#options.log.write("call-superseded", { tool: call.name });
+      call.fail(SUPERSEDED_ERROR);
+      return;
+    }
+    this.#finishHandover();
     const remaining = Math.max(0, this.#options.holdLimitMs - (Date.now() - call.receivedAt));
     const timer = setTimeout(() => this.#onHoldExpired(generation, call), remaining);
     timer.unref?.();
@@ -679,6 +902,7 @@ export class SessionHost implements ProviderSessionState {
   }
 
   #resetRun(): void {
+    this.#dropHandover("aborted");
     this.#runEnded();
     this.#runUsage = undefined;
     this.#buffer = [];
@@ -709,6 +933,7 @@ export class SessionHost implements ProviderSessionState {
   async #abort(error: Error, aborted: boolean): Promise<void> {
     const current = this.#current;
     if (!current || current.settled || this.#aborting) return;
+    this.#dropHandover("aborted");
     if (this.#startup) {
       // No prompt is outstanding: stopping the agent is the only way to stop the startup or the model selection.
       // The request ends first, so the error the interrupted startup throws doesn't replace this one. `#aborting`

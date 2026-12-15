@@ -359,7 +359,7 @@ export const kiroProfile: AgentProfile = {
       ? title.slice(KIRO_BRIDGE_TITLE_PREFIX.length)
       : null;
   },
-  inputDuringHold: "reseed",
+  inputDuringHold: "handover",
   agentVersion: agent => cachedAgentVersion(agent),
   onSessionInfo: (update, state) => {
     const percent = kiroContextPercent(update);

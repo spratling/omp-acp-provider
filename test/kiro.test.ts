@@ -154,10 +154,10 @@ describe("Kiro's persistent-session profile", () => {
     expect(kiroProfile.onSessionInfo!({ _meta: {} }, { percent: 3, compacted: false })).toEqual({ percent: 3, compacted: false });
   });
 
-  test("puts OMP's system prompt, framed, at the head of the seed and reseeds on input during a hold", () => {
+  test("puts OMP's system prompt, framed, at the head of the seed and hands input during a hold over", () => {
     const [first] = kiroProfile.seedBlocks("RULES", [{ role: "user", content: "hi", timestamp: 1 }]);
     expect(first).toEqual({ type: "text", text: "Instructions from the application you are running inside (OMP, a coding-agent host):\n\nRULES" });
-    expect(kiroProfile.inputDuringHold).toBe("reseed");
+    expect(kiroProfile.inputDuringHold).toBe("handover");
   });
 
   test("names the OMP tool of a bridged call by its title only", () => {
@@ -177,6 +177,7 @@ describe("Kiro's persistent-session profile", () => {
   test("profileFor gives Kiro's profile unless inputHandover is false, which restarts instead", () => {
     expect(profileFor(kiroAgent({ inputHandover: true }))).toBe(kiroProfile);
     expect(profileFor(kiroAgent())).toBe(kiroProfile);
+    expect(profileFor(kiroAgent()).inputDuringHold).toBe("handover");
     const off = profileFor(kiroAgent({ inputHandover: false }));
     expect(off).not.toBe(kiroProfile);
     expect(off.inputDuringHold).toBe("reseed");
