@@ -21,7 +21,14 @@ export type ReseedReason =
   | "system-changed"
   | "tools-changed"
   | "history-diverged"
+  /** Input during a held call, with the handover off (`inputHandover: false`). */
   | "input-during-hold"
+  /** Kiro didn't confirm the held call's result, and stop its first prompt, within the handover's limit. */
+  | "handover-timeout"
+  /** The agent refused the input sent during a held call's run, or Kiro's first prompt failed during the handover. */
+  | "handover-refused"
+  /** Input arrived while sibling calls of the held call were still queued (any profile). */
+  | "input-with-siblings"
   /** Kiro compacted the session on its own, and OMP's history has since changed (after OMP compacted). */
   | "agent-compacted"
   /** A held call's result is over what the agent passes on whole. */

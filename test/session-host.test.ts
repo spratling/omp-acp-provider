@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AssistantMessage, Message, Tool, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { killLiveAgentGroups, liveAgentGroups } from "../src/agent-process";
+import { profileFor } from "../src/agent-profile";
 import { createAssistantWriter } from "../src/assistant-writer";
 import type { AgentConfig } from "../src/config";
 import {
@@ -342,7 +343,7 @@ describe("SessionHost", () => {
     expect(env.plans()).toEqual(["no-session", "resume"]);
   });
 
-  test("with the agent refusing input during a held call, the request reseeds with input-during-hold", async () => {
+  test("with the agent refusing input during a held call, the request reseeds with handover-refused", async () => {
     const env = setup({ refuseConcurrentPrompt: true, prompts: [
       { actions: [{ call: { name: "read", arguments: {} } }, { sleep: 200 }] },
       { actions: [{ text: "reseeded" }] },
@@ -352,7 +353,7 @@ describe("SessionHost", () => {
     const call = toolCallOf(first.message);
     const second = await request(host, [user("a"), first.message, toolResult(call, "x"), user("also this")]);
     expect(second.text).toBe("reseeded");
-    expect(env.plans()).toEqual(["no-session", "resume", "input-during-hold"]);
+    expect(env.plans()).toEqual(["no-session", "resume", "handover-refused"]);
   });
 
   test("built-in tool notices are logged and not added to the text; bridge notices are ignored", async () => {
@@ -668,17 +669,21 @@ describe("SessionHost with Kiro's profile", () => {
   });
 
   /** A host for an agent configured as Kiro, with HOME in the test directory for the Kiro agent file. */
-  function setupKiro(script: ScriptOptions & Record<string, unknown>, hostOptions: Partial<SessionHostOptions> = {}) {
+  function setupKiro(script: ScriptOptions & Record<string, unknown>, hostOptions: Partial<SessionHostOptions> = {},
+    agentFields: Partial<AgentConfig> = {}) {
     const env = setup({ modes: MODES, kiroCancelOnSecondPrompt: true, ...script } as ScriptOptions, hostOptions);
     process.env.HOME = env.dir;
     process.env.PI_CODING_AGENT_DIR = env.dir;
     Object.assign(env.agent, {
       id: "kiro", name: "Kiro CLI",
       capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true },
-    });
+    }, agentFields);
     const reseeds: [string, number | undefined][] = [];
-    const makeHost = (overrides: Partial<SessionHostOptions> = {}) =>
-      env.makeHost({ onReseed: (reason, percent) => reseeds.push([reason, percent]), ...overrides });
+    // The profile is built here, after the agent fields are set, with a version read that starts no process.
+    const makeHost = (overrides: Partial<SessionHostOptions> = {}) => env.makeHost({
+      profile: { ...profileFor(env.agent), agentVersion: async () => "fake-1.0" },
+      onReseed: (reason, percent) => reseeds.push([reason, percent]), ...overrides,
+    });
     return { ...env, makeHost, reseeds };
   }
   const kiroRequest = (host: SessionHost, messages: Message[], options: Parameters<typeof request>[2] = {}) =>
@@ -734,11 +739,11 @@ describe("SessionHost with Kiro's profile", () => {
     expect(env.logEvents().filter(entry => entry.event === "builtin-tool-seen").map(entry => entry.toolName)).toEqual(["shell"]);
   });
 
-  test("CUJ 2: a tool result with new input reseeds with input-during-hold and reports the last context percentage", async () => {
+  test("with inputHandover false, a tool result with new input reseeds with input-during-hold and reports the last context percentage", async () => {
     const env = setupKiro({ prompts: [
       { actions: [{ sessionInfo: { percent: 41.6 } }, { call: { name: "bash", arguments: { command: "make" } } }] },
       { actions: [{ text: "replayed" }] },
-    ] });
+    ] }, {}, { inputHandover: false });
     const host = env.makeHost();
     const first = await kiroRequest(host, [user("build")]);
     const call = toolCallOf(first.message);
@@ -753,7 +758,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(env.received("session/new")).toHaveLength(2);
   });
 
-  test("CUJ 2: with queued siblings, and with no context percentage yet, the reseed reports none", async () => {
+  test("with queued siblings, input reseeds with input-with-siblings, and with no context percentage yet the reseed reports none", async () => {
     const env = setupKiro({ prompts: [
       { actions: [{ calls: [{ name: "read", arguments: { path: "1" } }, { name: "read", arguments: { path: "2" } }] }] },
       { actions: [{ text: "replayed" }] },
@@ -763,7 +768,7 @@ describe("SessionHost with Kiro's profile", () => {
     const call = toolCallOf(first.message);
     await Bun.sleep(200);
     await kiroRequest(host, [user("read both"), first.message, toolResult(call, "one"), user("stop")]);
-    expect(env.reseeds.at(-1)).toEqual(["input-during-hold", undefined]);
+    expect(env.reseeds.at(-1)).toEqual(["input-with-siblings", undefined]);
   });
 
   test("CUJ 2, Claude's profile: the same request still hands over with a second session/prompt", async () => {
@@ -778,6 +783,207 @@ describe("SessionHost with Kiro's profile", () => {
     await request(host, [user("a"), first.message, toolResult(call, "x"), user("also this")]);
     expect(env.received("session/prompt")).toHaveLength(2);
     expect(reseeds).toEqual(["no-session"]);
+  });
+
+  describe("the handover of input during a held call (H1)", () => {
+    const held = { call: { name: "bash", arguments: { command: "make" } } };
+    const handovers = (env: Env) => env.logEvents().filter(entry => entry.event === "handover");
+    const isIn = (method: string) => (entry: Record<string, any>) => entry.dir === "in" && entry.message.method === method;
+    async function until(check: () => boolean, what: string): Promise<void> {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (check()) return;
+        await Bun.sleep(10);
+      }
+      throw new Error(`timed out waiting for ${what}`);
+    }
+
+    /** Sends a request that ends in the held call, then one with its result plus new input. */
+    async function handOver(env: ReturnType<typeof setupKiro>, options: {
+      host?: Partial<SessionHostOptions>; isError?: boolean; beforeSecond?: (host: SessionHost) => Promise<void>;
+      signal?: AbortSignal;
+    } = {}) {
+      const host = env.makeHost({ handoverTimeoutMs: 300, ...options.host });
+      const first = await kiroRequest(host, [user("build")]);
+      const call = toolCallOf(first.message);
+      await options.beforeSecond?.(host);
+      const history = [user("build"), first.message, toolResult(call, "build output", options.isError), user("use -j4")];
+      const second = await kiroRequest(host, history, options.signal ? { signal: options.signal } : {});
+      return { host, first, second };
+    }
+
+    test("1. the held call's result and the input continue the same session, cancel before the input", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("ok");
+      expect(env.received("session/new")).toHaveLength(1);
+      const prompts = env.received("session/prompt");
+      expect(prompts).toHaveLength(2);
+      const records = env.records();
+      const secondPromptAt = records.map((entry, index) => [entry, index] as const).filter(([entry]) => isIn("session/prompt")(entry))[1]![1];
+      const cancelAt = records.findIndex(isIn("session/cancel"));
+      expect(cancelAt).toBeGreaterThan(-1);
+      expect(cancelAt).toBeLessThan(secondPromptAt);
+      expect(promptText(prompts[1])).toContain("use -j4");
+      expect(promptText(prompts[1])).not.toContain("build output");
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "sent", toolCallId: expect.stringMatching(/^tc-/), terminalStatus: "completed",
+        firstStopReason: "cancelled", tool: "bash" })]);
+      expect(env.plans()).toEqual(["no-session", "resume"]);
+      expect(env.logEvents().find(entry => entry.event === "plan" && entry.handover)).toBeDefined();
+      expect(env.logEvents().find(entry => entry.event === "cancel")).toMatchObject({ handover: true });
+      expect(env.reseeds).toEqual([["no-session", undefined]]);
+    });
+
+    for (const stray of ["toolLoad", "sameName"] as const) {
+      test(`2. a stray terminal update (${stray}) right after the result doesn't send the cancel`, async () => {
+        const env = setupKiro({ kiroToolUpdates: { terminalDelayMs: 150, strayTerminalAfterResult: stray },
+          prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+        const { second } = await handOver(env);
+        expect(second.text).toBe("ok");
+        const result = env.records().find(entry => entry.event === "toolResult")!;
+        const cancel = env.records().find(isIn("session/cancel"))!;
+        expect(cancel.at - result.at).toBeGreaterThanOrEqual(100);
+        expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "sent" })]);
+      });
+    }
+
+    test("3. text and thinking in the window are dropped and counted", async () => {
+      const env = setupKiro({ kiroToolUpdates: { terminalDelayMs: 50 },
+        prompts: [{ actions: [held, { text: "STALE" }, { thought: "hmm" }, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("ok");
+      expect(handovers(env)[0]).toMatchObject({ outcome: "sent", droppedTextChars: 5, droppedThinkingChars: 3 });
+    });
+
+    test("4. a call in the window is refused as superseded and never reaches OMP", async () => {
+      const env = setupKiro({ kiroToolUpdates: { terminalDelayMs: 200 }, prompts: [
+        { actions: [held, { startCall: { name: "read", arguments: { path: "x" } } }, { wait: true }] },
+        { actions: [{ text: "ok" }] },
+      ] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("ok");
+      expect(second.message.content.some(part => part.type === "toolCall")).toBe(false);
+      expect(handovers(env)[0]).toMatchObject({ outcome: "sent", refusedCalls: 1 });
+      expect(env.logEvents().find(entry => entry.event === "call-superseded")).toMatchObject({ tool: "read" });
+      const records = env.records();
+      const refused = records.find(entry => entry.event === "toolResult" && entry.name === "read")!;
+      expect(refused).toMatchObject({ isError: true });
+      expect(refused.text).toContain("Superseded");
+      expect(records.indexOf(refused)).toBeLessThan(records.findIndex(isIn("session/cancel")));
+    });
+
+    test("5. a first prompt that ends on its own sends the input with no cancel", async () => {
+      const env = setupKiro({ kiroToolUpdates: { terminalDelayMs: 200 }, prompts: [{ actions: [held] }, { actions: [{ text: "ok" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("ok");
+      expect(env.records().some(isIn("session/cancel"))).toBe(false);
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "run-ended", firstStopReason: "end_turn" })]);
+    });
+
+    test("6. no terminal update within the limit restarts with handover-timeout", async () => {
+      const env = setupKiro({ kiroToolUpdates: { omitTerminal: true },
+        prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "replayed" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("replayed");
+      expect(env.plans()).toEqual(["no-session", "resume", "handover-timeout"]);
+      expect(env.reseeds.at(-1)?.[0]).toBe("handover-timeout");
+      const replay = promptText(env.received("session/prompt")[1]);
+      expect(replay).toContain("build output");
+      expect(replay).toContain("use -j4");
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "timeout", terminalStatus: null, sendMs: null })]);
+    });
+
+    test("7. a failed terminal status hands over as a completed one", async () => {
+      const env = setupKiro({ kiroToolUpdates: { terminalStatus: "failed" },
+        prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+      const { second } = await handOver(env, { isError: true });
+      expect(second.text).toBe("ok");
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "sent", terminalStatus: "failed" })]);
+    });
+
+    test("8. Kiro refusing the input restarts with handover-refused, with one handover event", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, refusePromptAfterCancel: { message: "busy" },
+        prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "replayed" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("replayed");
+      expect(env.plans()).toEqual(["no-session", "resume", "handover-refused"]);
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "refused" })]);
+    });
+
+    test("9. an abort during the wait sends no input", async () => {
+      const env = setupKiro({ kiroToolUpdates: { omitTerminal: true }, prompts: [{ actions: [held, { wait: true }] }] });
+      const controller = new AbortController();
+      const pending = handOver(env, { signal: controller.signal, beforeSecond: async () => {
+        void until(() => env.logEvents().some(entry => entry.event === "hold-end"), "hold-end").then(() => controller.abort());
+      } });
+      const { second } = await pending;
+      expect(second.result).toMatchObject({ kind: "failed", aborted: true });
+      expect(env.received("session/prompt")).toHaveLength(1);
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "aborted" })]);
+    });
+
+    test("11. hold-start names the matched ACP call; the window's updates and the version are logged", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+      await handOver(env, { beforeSecond: () => until(() => env.logEvents().some(entry => entry.event === "agent-version"), "agent-version") });
+      const holdStart = env.logEvents().find(entry => entry.event === "hold-start")!;
+      expect(holdStart.toolCallId).toMatch(/^tc-/);
+      expect(env.logEvents().find(entry => entry.event === "agent-version")).toMatchObject({ agent: "kiro", version: "fake-1.0", source: "cli" });
+      const updates = env.logEvents().filter(entry => entry.event === "handover-tool-update");
+      expect(updates).toContainEqual(expect.objectContaining({ toolCallId: holdStart.toolCallId, status: "completed" }));
+      expect(handovers(env)[0]).toMatchObject({ toolCallId: holdStart.toolCallId, agentVersion: "fake-1.0" });
+    });
+
+    test("11. a version read that hasn't finished logs agentVersion null", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "ok" }] }] });
+      await handOver(env, { host: { profile: { ...profileFor(env.agent), agentVersion: () => new Promise(() => {}) } } });
+      expect(handovers(env)[0]).toMatchObject({ outcome: "sent", agentVersion: null });
+    });
+
+    test("13. a first prompt that fails during the wait restarts with handover-refused", async () => {
+      const env = setupKiro({ kiroToolUpdates: { terminalDelayMs: 100 },
+        prompts: [{ actions: [held, { error: { message: "boom" } }] }, { actions: [{ text: "replayed" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("replayed");
+      expect(env.plans()).toEqual(["no-session", "resume", "handover-refused"]);
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "first-failed" })]);
+    });
+
+    test("14. a first prompt that ignores the cancel ends in handover-timeout", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, ignoreCancel: true,
+        prompts: [{ actions: [held, { wait: true }] }, { actions: [{ text: "replayed" }] }] });
+      const { second } = await handOver(env);
+      expect(second.text).toBe("replayed");
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "timeout", terminalStatus: "completed" })]);
+    });
+
+    test("15. among same-name ACP calls, the one with the held call's arguments is matched", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, prompts: [
+        { actions: [{ bridgedToolCall: { name: "bash", arguments: { command: "other" } } }, held, { wait: true }] },
+        { actions: [{ text: "ok" }] },
+      ] });
+      await handOver(env);
+      const holdStart = env.logEvents().find(entry => entry.event === "hold-start")!;
+      expect(holdStart.toolCallId).toMatch(/^tc-/);
+      expect(handovers(env)[0]).toMatchObject({ outcome: "sent", toolCallId: holdStart.toolCallId });
+    });
+
+    test("16. a failure after the input prompt's first output takes the ordinary error path", async () => {
+      const env = setupKiro({ kiroToolUpdates: {}, prompts: [
+        { actions: [held, { wait: true }] },
+        { actions: [{ text: "partial" }, { error: { message: "boom" } }] },
+      ] });
+      const { second } = await handOver(env);
+      expect(second.result.kind).toBe("failed");
+      expect(second.message.errorMessage).toContain("boom");
+      expect(env.plans()).toEqual(["no-session", "resume"]);
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "sent" })]);
+    });
+
+    test("17. the process exiting during the wait ends the handover as aborted", async () => {
+      const env = setupKiro({ kiroToolUpdates: { omitTerminal: true }, prompts: [{ actions: [held, { sleep: 100 }, { exit: 1 }] }] });
+      const { second } = await handOver(env);
+      expect(second.result.kind).toBe("failed");
+      expect(handovers(env)).toEqual([expect.objectContaining({ outcome: "aborted" })]);
+    });
   });
 
   test("a session that can't be locked fails before any prompt", async () => {
@@ -818,7 +1024,7 @@ describe("SessionHost with Kiro's profile", () => {
 
   test("the watchdog ends a reseed from a held call whose initialize goes unanswered", async () => {
     const env = setupKiro({ prompts: [{ actions: [{ call: { name: "bash", arguments: { command: "make" } } }] }],
-      hang: { method: "initialize", skip: 1 } }, { streamIdleTimeoutMs: 1000 });
+      hang: { method: "initialize", skip: 1 } }, { streamIdleTimeoutMs: 1000 }, { inputHandover: false });
     const host = env.makeHost();
     const first = await kiroRequest(host, [user("build")]);
     const call = toolCallOf(first.message);
@@ -971,7 +1177,7 @@ describe("SessionHost with Kiro's profile", () => {
     const env = setupKiro({ prompts: [
       { actions: [{ startCall: { name: "bash", arguments: {} } }, { sleep: 100 }, { sessionCredits: 0.05 }, { awaitCalls: true }] },
       { actions: [{ text: "replayed" }, { sessionCredits: 0.03 }] },
-    ] });
+    ] }, {}, { inputHandover: false });
     const host = env.makeHost();
     const first = await kiroRequest(host, [user("a")]);
     expect(first.message.usage.credits).toBeUndefined();

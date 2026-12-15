@@ -1,11 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ompAcpProvider, { __testing } from "../index";
+import { resetAgentVersionCache } from "../src/kiro";
 import type { ExtensionAPI, ExtensionModelQuery, ProviderConfig } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 
 import type { AssistantMessage, Model as OmpModel } from "@oh-my-pi/pi-ai";
+
+// Hosts created through the plugin read the fake agent's version (Bun's) once per command path.
+afterEach(() => resetAgentVersionCache());
 
 function textOf(message: AssistantMessage): string {
   return message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("");
@@ -522,7 +526,7 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
-  test("Kiro, persistent: input during a held call shows the reseed notice", async () => {
+  test("Kiro, persistent: input during a held call, with inputHandover false, shows the reseed notice", async () => {
     await runPersistentKiro({ prompts: [
       { actions: [{ sessionInfo: { percent: 42 } }, { call: { name: "read", arguments: {} } }] },
       { actions: [{ text: "replayed" }] },
@@ -534,11 +538,9 @@ describe("ACP provider config and prompt", () => {
         { role: "user", content: "and this", timestamp: 3 });
       const reply = await send(history);
       expect(reply.content).toEqual([expect.objectContaining({ type: "text", text: "replayed" })]);
-      const text = "Kiro: a message sent while a tool was running restarted the session and replayed the whole conversation "
-        + "(context 42% full). To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.";
-      expect(notices).toEqual([[text, "info"]]);
+      expect(notices).toEqual([[__testing.restartNotice("input-during-hold", 42), "info"]]);
       expect(log()).toContain('"event":"notice"');
-    });
+    }, { inputHandover: false });
   });
 
   test("Kiro, persistent: a context breakdown stores no window and shows no notice", async () => {
@@ -550,9 +552,27 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
-  test("the input-during-hold notice leaves out the percentage when Kiro has sent none", () => {
-    expect(__testing.inputDuringHoldNotice(undefined)).toBe("Kiro: a message sent while a tool was running restarted the session "
-      + "and replayed the whole conversation. To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.");
+  test("the restart notice names the reason, with the context percentage when Kiro has sent one", () => {
+    for (const reason of ["input-during-hold", "handover-timeout", "handover-refused", "input-with-siblings"] as const) {
+      expect(__testing.restartNotice(reason, 41.6)).toBe("Kiro: new input arrived while a tool was running and the session had to restart, "
+        + `replaying the whole conversation (context 42% full; reason: ${reason}). `
+        + "For messages you type, a follow-up (Ctrl+Q) waits until Kiro finishes and avoids this.");
+      expect(__testing.restartNotice(reason, undefined)).toBe("Kiro: new input arrived while a tool was running and the session had to restart, "
+        + `replaying the whole conversation (reason: ${reason}). `
+        + "For messages you type, a follow-up (Ctrl+Q) waits until Kiro finishes and avoids this.");
+    }
+  });
+
+  test("the restart notice is shown for Kiro's input restarts only", () => {
+    const kiro = { capabilities: { kiroAgentMode: true, persistentSession: true } };
+    const claude = { capabilities: { limitRecognition: true, persistentSession: true } };
+    for (const reason of ["input-during-hold", "handover-timeout", "handover-refused", "input-with-siblings"] as const) {
+      expect(__testing.restartNoticeFor(kiro, reason, 10)).toBe(__testing.restartNotice(reason, 10));
+      expect(__testing.restartNoticeFor(claude, reason, 10)).toBeUndefined();
+    }
+    for (const reason of ["no-session", "process-died", "history-diverged", "result-too-large", "agent-compacted"] as const) {
+      expect(__testing.restartNoticeFor(kiro, reason, 10)).toBeUndefined();
+    }
   });
 
   test("auto-approves ACP permission requests for one operation only", () => {
@@ -941,6 +961,27 @@ describe("ACP provider config and prompt", () => {
         writeFileSync(path, JSON.stringify({ agents: [{ id: "codex", command: "codex-acp", [key]: key === "persistentSession" ? true : 600_000 }] }));
         expect(() => __testing.readAgents(path)).toThrow(`${key} is only supported for agents with persistent sessions (claude, kiro)`);
       }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("reads inputHandover for kiro only, default true", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
+    const path = join(dir, "config.json");
+    const load = (config: unknown) => {
+      writeFileSync(path, JSON.stringify(config));
+      return __testing.readAgents(path);
+    };
+    try {
+      expect(load({ auto: { kiro: true } })[0]?.inputHandover).toBe(true);
+      expect(load({ agents: [{ id: "kiro" }] })[0]?.inputHandover).toBe(true);
+      expect(load({ agents: [{ id: "kiro", inputHandover: false }] })[0]?.inputHandover).toBe(false);
+      expect(load({ auto: { kiro: true }, agents: [{ id: "kiro", inputHandover: false }] })[0]?.inputHandover).toBe(false);
+      expect(load({ auto: { claude: true } })[0]?.inputHandover).toBeUndefined();
+      for (const entry of [{ id: "claude", inputHandover: true }, { id: "custom", command: "agent", inputHandover: false }]) {
+        expect(() => load({ agents: [entry] }))
+          .toThrow(`agents[0].inputHandover is only supported for agents with Kiro persistent sessions (kiro)`);
+      }
+      expect(() => load({ agents: [{ id: "kiro", inputHandover: "no" }] })).toThrow("agents[0].inputHandover must be a boolean");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -4,7 +4,7 @@
  * Each `session/prompt` takes the next entry of `prompts` (shared by every process started with the
  * same script, through a counter file next to the record file) and runs its actions. Every message
  * the agent receives, and what it saw of tool results, cancels and permissions, is appended to
- * `record` as JSON lines, so tests can check what the plugin sent.
+ * `record` as JSON lines, each with the time it was written (`at`), so tests can check what the plugin sent and when.
  */
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -25,6 +25,8 @@ type Action =
   | { sessionInfo: { percent: number; tokens?: number; stale?: boolean } }
   /** Kiro's running credit total for the session (`session_info_update`, kind `session_usage`). */
   | { sessionCredits: number }
+  /** Kiro's `tool_call` update for a bridged call that makes no MCP call: a decoy for matching tests. */
+  | { bridgedToolCall: { name: string; arguments?: Record<string, unknown> } }
   /** Starts a tool call, then closes its connection before the result arrives. */
   | { dropCall: ToolCallSpec }
   | { permission: { title: string } }
@@ -63,11 +65,28 @@ type Script = {
   promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
   /** Leaves the model select out of `session/new`, as an agent without model choices does. */
   noModelOption?: boolean;
+  /**
+   * Sends Kiro's ACP updates around each tool call, in the order check K10 recorded: an optional "Tool Load"
+   * `tool_call` and its `completed` update, then the bridged `tool_call` (`pending`, then `in_progress`), a 20 ms pause,
+   * the MCP call, and after its result the terminal `tool_call_update`, scheduled `terminalDelayMs` (default 0) later.
+   * `callTool` returns at once, so the next action runs during the delay, and the update is sent when the timer fires
+   * whether or not the prompt was cancelled. That is the fake's assumption: K10 always sent the cancel after the
+   * terminal update, so it never showed what Kiro does when the cancel comes first. `terminalStatus` defaults to
+   * `completed`, or `failed` when the result is an error, which is also an assumption: no K10 run had a call in the
+   * window. `strayTerminalAfterResult` sends, right after the result, a call with no MCP side that ends at once: a
+   * "Tool Load" one, or a bridged one for the same tool with other arguments.
+   */
+  kiroToolUpdates?: {
+    toolLoad?: boolean; terminalDelayMs?: number; omitTerminal?: boolean; terminalStatus?: "completed" | "failed";
+    strayTerminalAfterResult?: "toolLoad" | "sameName";
+  };
+  /** The first `session/prompt` after a `session/cancel` fails with this error; once per process, using no entry. */
+  refusePromptAfterCancel?: { message: string };
 };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
 const counterPath = `${script.record}.counter`;
-const record = (entry: Record<string, unknown>) => appendFileSync(script.record, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
+const record = (entry: Record<string, unknown>) => appendFileSync(script.record, `${JSON.stringify({ pid: process.pid, at: Date.now(), ...entry })}\n`);
 const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
 let nextId = 1;
 const pendingClientRequests = new Map<number, (result: unknown) => void>();
@@ -75,6 +94,8 @@ let sessionCounter = 0;
 let mcp: { url: string; headers: Record<string, string> } | undefined;
 let mcpInitialized = false;
 let currentMode: string | undefined;
+let cancelSeen = false;
+let refusedAfterCancel = false;
 
 function takePromptIndex(): number {
   const index = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) : 0;
@@ -117,8 +138,32 @@ async function mcpPost(body: unknown, signal?: AbortSignal): Promise<{ messages:
   return { messages };
 }
 
-async function callTool(spec: ToolCallSpec, signal: AbortSignal): Promise<string> {
+const BRIDGE_PREFIX = "@omp-native-tools/";
+
+/** Kiro's updates for a call with no MCP side that ends at once. */
+function sendEndedCall(sessionId: string, kind: "toolLoad" | "sameName", name: string): void {
+  const toolCallId = `${kind === "toolLoad" ? "load" : "stray"}-${nextId++}`;
+  update(sessionId, kind === "toolLoad"
+    ? { sessionUpdate: "tool_call", toolCallId, title: "Tool Load", status: "in_progress", rawInput: { id: `tool::omp-native-tools::${name}` } }
+    : { sessionUpdate: "tool_call", toolCallId, title: `${BRIDGE_PREFIX}${name}`, status: "pending", rawInput: { stray: true },
+      _meta: { kiro: { serverName: "omp-native-tools" } } });
+  update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+}
+
+async function callTool(spec: ToolCallSpec, signal: AbortSignal, sessionId: string): Promise<string> {
   if (!mcp) throw new Error("no MCP server");
+  const kiro = script.kiroToolUpdates;
+  let toolCallId: string | undefined;
+  if (kiro) {
+    if (kiro.toolLoad) sendEndedCall(sessionId, "toolLoad", spec.name);
+    toolCallId = `tc-${nextId++}`;
+    update(sessionId, {
+      sessionUpdate: "tool_call", toolCallId, title: `${BRIDGE_PREFIX}${spec.name}`, status: "pending", rawInput: spec.arguments ?? {},
+      _meta: { kiro: { serverName: "omp-native-tools" } },
+    });
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+    await Bun.sleep(20);
+  }
   if (!mcpInitialized) {
     await mcpPost({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } } });
     mcpInitialized = true;
@@ -132,7 +177,19 @@ async function callTool(spec: ToolCallSpec, signal: AbortSignal): Promise<string
   const final = messages.find(message => message.id === id) as { result?: { content?: { type: string; text?: string }[]; isError?: boolean } } | undefined;
   const full = (final?.result?.content ?? []).map(part => part.text ?? `[${part.type}]`).join("");
   const text = script.kiroTruncateResults && full.length > 30_000 ? `${full.slice(0, 100)}\n[truncated]\n${full.slice(-100)}` : full;
-  record({ event: "toolResult", name: spec.name, text, isError: final?.result?.isError === true, progress });
+  const isError = final?.result?.isError === true;
+  record({ event: "toolResult", name: spec.name, text, isError, progress, ...(toolCallId ? { toolCallId } : {}) });
+  if (kiro && toolCallId) {
+    if (kiro.strayTerminalAfterResult) sendEndedCall(sessionId, kiro.strayTerminalAfterResult, spec.name);
+    if (!kiro.omitTerminal) {
+      const status = kiro.terminalStatus ?? (isError ? "failed" : "completed");
+      const id = toolCallId;
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: id, status });
+        record({ event: "terminalUpdate", toolCallId: id, status });
+      }, kiro.terminalDelayMs ?? 0);
+    }
+  }
   return text;
 }
 
@@ -180,9 +237,14 @@ async function runPrompt(id: unknown, sessionId: string): Promise<void> {
         update(sessionId, { sessionUpdate: "session_info_update", _meta: { kiro: {
           kind: "session_usage", credits: [{ usage: action.sessionCredits, unit: "credit", unitPlural: "credits" }],
         } } });
+      } else if ("bridgedToolCall" in action) {
+        update(sessionId, {
+          sessionUpdate: "tool_call", toolCallId: `decoy-${nextId++}`, title: `${BRIDGE_PREFIX}${action.bridgedToolCall.name}`,
+          status: "pending", rawInput: action.bridgedToolCall.arguments ?? {}, _meta: { kiro: { serverName: "omp-native-tools" } },
+        });
       } else if ("dropCall" in action) {
         const controller = new AbortController();
-        callTool(action.dropCall, controller.signal).catch(() => record({ event: "callDropped", name: action.dropCall.name }));
+        callTool(action.dropCall, controller.signal, sessionId).catch(() => record({ event: "callDropped", name: action.dropCall.name }));
         await Bun.sleep(150);
         controller.abort();
       } else if ("toolNotice" in action) {
@@ -199,13 +261,13 @@ async function runPrompt(id: unknown, sessionId: string): Promise<void> {
       } else if ("call" in action || "calls" in action) {
         const specs = "call" in action ? [action.call] : action.calls;
         try {
-          const texts = await Promise.all(specs.map(spec => callTool(spec, prompt.controller.signal)));
+          const texts = await Promise.all(specs.map(spec => callTool(spec, prompt.controller.signal, sessionId)));
           if (action.echo) for (const text of texts) update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `result: ${text}` } });
         } catch (error) {
           record({ event: "toolCallFailed", message: String(error) });
         }
       } else if ("startCall" in action) {
-        const pending = callTool(action.startCall, prompt.controller.signal);
+        const pending = callTool(action.startCall, prompt.controller.signal, sessionId);
         pending.catch(error => record({ event: "toolCallFailed", message: String(error) }));
         started.push(pending);
       } else if ("awaitCalls" in action) {
@@ -288,6 +350,12 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     case "session/prompt": {
       const sessionId = String(params.sessionId);
+      if (script.refusePromptAfterCancel && cancelSeen && !refusedAfterCancel) {
+        refusedAfterCancel = true;
+        record({ event: "promptRefused" });
+        send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: script.refusePromptAfterCancel.message } });
+        return;
+      }
       if (active) {
         if (script.kiroCancelOnSecondPrompt) {
           record({ event: "cancelledBySecondPrompt" });
@@ -308,6 +376,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
     case "session/cancel":
+      cancelSeen = true;
       record({ event: "cancel" });
       if (active && !script.ignoreCancel) {
         active.cancelled = true;

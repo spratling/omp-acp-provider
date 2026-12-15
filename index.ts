@@ -22,7 +22,7 @@ import {
   composeOmpSystemPrompt, gateImages, hasMessageContent, OMP_TOOL_POLICY, oneShotPromptBlocks, promptInstructions, sendableBlocks,
   toolNotice,
 } from "./src/prompt-render";
-import { systemKeyOf, toolsKeyOf } from "./src/ledger";
+import { systemKeyOf, toolsKeyOf, type ReseedReason } from "./src/ledger";
 import { SessionHost, hostFor, liveHostCount, stallError } from "./src/session-host";
 import { openSessionLog, type SessionLog } from "./src/session-log";
 import { createOmpToolBridge, type OmpToolBridge, type OmpToolRequest } from "./src/tool-bridge";
@@ -81,11 +81,24 @@ function recordFailure(agent: AgentConfig, message: AssistantMessage, error: unk
   }
 }
 
-/** The notice for a Kiro reseed caused by a message sent while a tool was running (CUJ 2 in the design). */
-function inputDuringHoldNotice(contextPercent: number | undefined): string {
-  const context = contextPercent === undefined ? "" : ` (context ${Math.round(contextPercent)}% full)`;
-  return `Kiro: a message sent while a tool was running restarted the session and replayed the whole conversation${context}. `
-    + "To avoid the replay, send it as a follow-up (Ctrl+Q), which waits until Kiro finishes.";
+/** The restarts caused by input during a held call, which show Kiro's notice. */
+const RESTART_NOTICE_REASONS: ReadonlySet<ReseedReason> = new Set<ReseedReason>([
+  "input-during-hold", "handover-timeout", "handover-refused", "input-with-siblings",
+]);
+
+/**
+ * The notice for a Kiro restart caused by input during a held call (Technical Plan section 5 of
+ * `plans/kiro-steering-handover-design.md`). The input may be the advisor's, so it doesn't say the user sent it.
+ */
+function restartNotice(reason: ReseedReason, contextPercent: number | undefined): string {
+  const context = contextPercent === undefined ? `reason: ${reason}` : `context ${Math.round(contextPercent)}% full; reason: ${reason}`;
+  return `Kiro: new input arrived while a tool was running and the session had to restart, replaying the whole conversation (${context}). `
+    + "For messages you type, a follow-up (Ctrl+Q) waits until Kiro finishes and avoids this.";
+}
+
+/** The notice `onReseed` shows for this agent and restart, if any: Kiro's, for input during a held call. */
+function restartNoticeFor(agent: Pick<AgentConfig, "capabilities">, reason: ReseedReason, contextPercent: number | undefined): string | undefined {
+  return agent.capabilities?.kiroAgentMode && RESTART_NOTICE_REASONS.has(reason) ? restartNotice(reason, contextPercent) : undefined;
 }
 
 /** Request option fields that might tell a subagent's or a side request apart from the main session's. */
@@ -160,8 +173,8 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                 ...(getStreamIdleTimeoutMs() === undefined ? {} : { streamIdleTimeoutMs: getStreamIdleTimeoutMs() }),
                 onContextWindow: (modelId, size) => observedContextWindows.set(modelId, size),
                 onReseed: (reason, contextPercent) => {
-                  if (reason !== "input-during-hold" || !agent.capabilities?.kiroAgentMode) return;
-                  const text = inputDuringHoldNotice(contextPercent);
+                  const text = restartNoticeFor(agent, reason, contextPercent);
+                  if (text === undefined) return;
                   log.write("notice", { text });
                   if (noticeContext?.hasUI) noticeContext.ui.notify(text, "info");
                 },
@@ -337,7 +350,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
 }
 
 export const __testing = {
-  readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, inputDuringHoldNotice, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
+  readAgents, agentDirectory, agentEnvironment, recordLimitVerdict, restartNotice, restartNoticeFor, AgentRunError, LimitReplyError, agentModel, findCatalogModel, getRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
   codeBuddyLocalStorageDirectory, currentModelProvider,
   oneShotPromptBlocks, gateImages, OMP_TOOL_POLICY, promptInstructions, composeOmpSystemPrompt, shouldUseOmpSystemPrompt, prepareAgentLaunch, toolNotice, allowPermissionRequest, createOmpToolBridge,
 };
