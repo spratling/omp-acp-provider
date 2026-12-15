@@ -691,7 +691,8 @@ export class SessionHost implements ProviderSessionState {
       generation: this.#generation, ompToolCallId: held.ompId, tool: held.call.name, toolCallId: this.#matchHeld(held.call),
       phase: "awaiting-terminal", input, answeredAt: Date.now(),
       terminalStatus: null, terminalMs: null, sendMs: null, firstStopReason: null,
-      droppedTextChars: 0, droppedThinkingChars: 0, refusedCalls: 0, idsBeforeSend: new Set(),
+      // Calls the first prompt already announced: their late updates don't count as the input prompt starting.
+      droppedTextChars: 0, droppedThinkingChars: 0, refusedCalls: 0, idsBeforeSend: new Set(this.#bridgedCalls.keys()),
     };
     handover.timer = setTimeout(() => this.#onHandoverTimeout(handover), this.#options.handoverTimeoutMs ?? HANDOVER_TIMEOUT_MS);
     handover.timer.unref?.();
