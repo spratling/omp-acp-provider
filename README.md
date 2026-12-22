@@ -208,6 +208,20 @@ cost is computed from them with the model's prices from the OMP catalog or `mode
 cost is what the same tokens would cost at API prices, not money spent. The context size shown in OMP comes from
 `usage_update`.
 
+## Usage in the status bar
+
+OMP's status bar shows how much of each plan is used, only for the agents the current session has used:
+
+- `Claude 42%/31%`: Claude's 5-hour and weekly limits.
+- `Kiro 10%`: all Kiro credits together, the monthly plan plus every bonus and add-on group. In the last week before a large
+  group expires, it adds the credits that will be lost: `Kiro 10% (19k exp 6d)`.
+
+Subagents and the advisor count as use; requests without tools (session titles, image descriptions) don't. The plugin asks
+Claude Code (`CLAUDE_CODE_EXECUTABLE` in the agent's `env`, otherwise `claude` on `PATH`) and `kiro-cli` for these figures,
+under their own logins and without sending a prompt, when a request starts or ends and at most once a minute per agent. Both
+queries are undocumented, so an update can break them; the last figures then stay, and the session log gets
+`usage-read-failed`. Other agents show nothing.
+
 ## Claude: usage limits
 
 When Claude Code stops because of a usage limit, the plugin recognizes Claude's limit texts (the 5-hour session limit, the
