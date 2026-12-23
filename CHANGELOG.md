@@ -3,6 +3,15 @@
 What this fork changes over [OhYee/omp-acp-provider](https://github.com/OhYee/omp-acp-provider). Versions before 0.2.0 are
 upstream's.
 
+## Unreleased
+
+### Added
+
+- Plan usage in OMP's status bar for the agents the session has used: `Claude 42%/31%` (5-hour and weekly) and `Kiro 10%`
+  (all credit groups together, with a note in the last week before a large group expires). Requests without tools, such as
+  session titles, don't count as using an agent. The figures come from Claude Code and `kiro-cli` themselves, without a
+  prompt, at most once a minute per agent. A failed reading keeps the last figures and logs `usage-read-failed`.
+
 ## 0.5.0 - 2026-12-14
 
 ### Added

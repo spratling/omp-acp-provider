@@ -27,6 +27,7 @@ import { SessionHost, hostFor, liveHostCount, stallError } from "./src/session-h
 import { openSessionLog, type SessionLog } from "./src/session-log";
 import { createOmpToolBridge, type OmpToolBridge, type OmpToolRequest } from "./src/tool-bridge";
 import { applyContextUsage, mapPromptUsage, type ContextUsageState } from "./src/usage-mapper";
+import { UsageStatus } from "./src/usage-status";
 
 
 /**
@@ -129,14 +130,21 @@ function logRequest(log: SessionLog, context: { systemPrompt?: unknown; messages
   });
 }
 
+/** One per OMP process, so requests of subagents and the advisor count toward the session on screen. */
+const usageStatus = new UsageStatus();
+
 export default function ompAcpProvider(pi: ExtensionAPI) {
   let modelQuery: ExtensionModelQuery | undefined;
   // streamSimple gets no extension context, so the latest one is kept for notices.
   let noticeContext: Pick<ExtensionContext, "ui" | "hasUI"> | undefined;
-  pi.on("session_start", (_event, context) => {
+  const onSession = (_event: unknown, context: ExtensionContext) => {
     modelQuery = context.models;
     noticeContext = context;
-  });
+    // A subagent's session has no UI and must not clear the one on screen.
+    if (context.hasUI) usageStatus.start(context.ui);
+  };
+  pi.on("session_start", onSession);
+  pi.on("session_switch", onSession);
   const agents = readAgents();
   for (const agent of agents) {
     // Kiro: the measured windows shipped with the plugin, reported when OMP reads the model list (decision W1).
@@ -162,6 +170,12 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
         const sessionId = options.sessionId ?? "unknown-session";
         const sessionLog = () => openSessionLog(agentDirectory(), sessionId, agent.id);
         if (agent.capabilities?.persistentSession) logRequest(sessionLog(), context, options as unknown as Record<string, unknown>);
+        // Requests without tools (session titles, image descriptions) don't count as using the agent.
+        const touchUsage = () => {
+          if ((context.tools?.length ?? 0) === 0) return;
+          usageStatus.touch(agent, error => sessionLog().write("usage-read-failed", { error: error instanceof Error ? error.message : String(error) }));
+        };
+        touchUsage();
         if (agent.persistentSession) {
           if (!options.parentSessionId && (context.tools?.length ?? 0) > 0) {
             const found = hostFor(sessionId, agent.id, { providerSessionState: options.providerSessionState }, onClosed => {
@@ -201,6 +215,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                   writer.fail(options.signal?.aborted === true);
                 } finally {
                   writer.end();
+                  touchUsage();
                 }
               })();
               return stream;
@@ -341,6 +356,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
             outerSignal?.removeEventListener("abort", relayAbort);
             await bridge?.close();
             writer.end();
+            touchUsage();
           }
         })();
         return stream;
