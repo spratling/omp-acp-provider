@@ -8,6 +8,7 @@
   "keywords": ["omp", "omp-package", "acp", "provider"],
   "scripts": {
     "test": "bun test",
+    "test:omp": "bash scripts/test-omp.sh",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {

@@ -448,4 +448,15 @@ bun test
 bun run typecheck
 ```
 
+These use the `@oh-my-pi` packages in the lockfile, which needn't match your `omp`: a compiled `omp` runs the plugin with its
+own copies. The tests only fail on a different major version. To check against the version you have installed, run this before
+a release, or when something looks wrong after an OMP update:
+
+```sh
+bun run test:omp
+```
+
+It runs both checks in a temporary copy with the packages `omp --version` names, and leaves `node_modules` and the lockfile
+alone.
+
 The tests need a Bun that has `Bun.JSONC` (1.4.5 passes; 1.2.21 lacks it and fails two OpenCode JSONC tests).
