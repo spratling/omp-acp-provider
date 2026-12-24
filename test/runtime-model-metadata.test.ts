@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import type * as acp from "@agentclientprotocol/sdk";
 import { __testing } from "../index";
+import type { AgentConfig } from "../src/config";
+import { sessionConfigOptions } from "../src/model-catalog";
 
 function withTemporaryDirectory(run: (directory: string) => void): void {
   const directory = mkdtempSync(resolve(tmpdir(), "omp-acp-runtime-models-"));
@@ -21,6 +24,52 @@ function writeSnapshot(directory: string, fileName: string, timestamp: number, m
     ts: timestamp,
   }]), "utf8");
 }
+
+describe("sessionConfigOptions for an agent whose model list can arrive late", () => {
+  const agent: AgentConfig = {
+    id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: [], env: {}, contextWindow: 1000, maxTokens: 100,
+    modelOverrides: {}, capabilities: { lateModelOption: true },
+  };
+  const modelOptions = (...values: string[]): acp.SessionConfigOption[] => [{
+    id: "model", name: "Model", category: "model", type: "select", currentValue: values[0]!,
+    options: values.map(value => ({ name: value, value })),
+  }];
+  /** A session that delivers `updates` in order, then nothing more. */
+  function stubSession(initial: acp.SessionConfigOption[], updates: acp.SessionConfigOption[][] = []) {
+    const stub = {
+      reads: 0,
+      newSessionResponse: { sessionId: "s", configOptions: initial },
+      nextUpdate(): Promise<acp.ActiveSessionMessage> {
+        const configOptions = updates[stub.reads++];
+        if (!configOptions) return Promise.withResolvers<acp.ActiveSessionMessage>().promise;
+        const update: acp.SessionUpdate = { sessionUpdate: "config_option_update", configOptions };
+        return Promise.resolve({ kind: "session_update", notification: { sessionId: "s", update }, update });
+      },
+    };
+    return stub;
+  }
+
+  test("fails when no list comes", async () => {
+    await expect(sessionConfigOptions(agent, stubSession([]), 20)).rejects.toThrow("sent no model list within");
+  });
+
+  test("doesn't take a pinned model, offered alone before the list loads, for the list", async () => {
+    const full = modelOptions("opus", "sonnet");
+    expect(await sessionConfigOptions(agent, stubSession(modelOptions("opus"), [full]), 1000)).toEqual(full);
+  });
+
+  test("accepts an update with a single model", async () => {
+    const single = modelOptions("sonnet");
+    expect(await sessionConfigOptions(agent, stubSession(modelOptions("opus"), [single]), 1000)).toEqual(single);
+  });
+
+  test("doesn't wait when session/new already has the list", async () => {
+    const full = modelOptions("opus", "sonnet");
+    const session = stubSession(full);
+    expect(await sessionConfigOptions(agent, session, 20)).toEqual(full);
+    expect(session.reads).toBe(0);
+  });
+});
 
 describe("runtime ACP model metadata", () => {
   test("discovers hashed .info files and only projects model token limits", () => {

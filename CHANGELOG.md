@@ -12,6 +12,12 @@ upstream's.
   session titles, don't count as using an agent. The figures come from Claude Code and `kiro-cli` themselves, without a
   prompt, at most once a minute per agent. A failed reading keeps the last figures and logs `usage-read-failed`.
 
+### Fixed
+
+- Kiro's model list no longer shrinks to the bare `kiro` model when Kiro answers `session/new` before its list has loaded,
+  which made OMP report fallback chains with "unknown model: acp-kiro/...". Discovery waits up to 5 seconds for the list;
+  if it doesn't come, OMP keeps the last cached one.
+
 ## 0.5.0 - 2026-12-14
 
 ### Added

@@ -279,6 +279,52 @@ export function agentModel(agent: AgentConfig, modelId = agent.id, modelName = a
   };
 }
 
+/** How long discovery waits for a late model list. With a slow `session/new` (10 s seen), still within OMP's 15 s limit. */
+export const MODEL_LIST_WAIT_MS = 5_000;
+
+type SelectOption = Extract<acp.SessionConfigOption, { type: "select" }>;
+
+function findModelOption(options: readonly acp.SessionConfigOption[]): SelectOption | undefined {
+  return options.find((option): option is SelectOption =>
+    option.type === "select" && (option.category === "model" || option.id === "model"));
+}
+
+function modelChoices(option: SelectOption): acp.SessionConfigSelectOption[] {
+  return option.options.flatMap(entry => "options" in entry ? entry.options : [entry]);
+}
+
+/**
+ * The session's config options. For an agent with `lateModelOption`, waits for the update that carries its model list
+ * if `session/new` came without it, and throws if none arrives: a result without the list would replace OMP's cached one.
+ */
+export async function sessionConfigOptions(
+  agent: AgentConfig,
+  session: Pick<acp.ActiveSession, "newSessionResponse" | "nextUpdate">,
+  waitMs = MODEL_LIST_WAIT_MS,
+): Promise<acp.SessionConfigOption[]> {
+  const initial = session.newSessionResponse.configOptions ?? [];
+  if (!agent.capabilities?.lateModelOption) return initial;
+  const initialOption = findModelOption(initial);
+  // Before its list loads, Kiro offers a model pinned in its settings as the only choice.
+  if (initialOption && modelChoices(initialOption).length >= 2) return initial;
+
+  const lateOptions = async () => {
+    for (;;) {
+      const event = await session.nextUpdate();
+      if (event.kind !== "session_update" || event.update.sessionUpdate !== "config_option_update") continue;
+      if (findModelOption(event.update.configOptions)) return event.update.configOptions;
+    }
+  };
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => timeout.reject(new Error(`${agent.name} sent no model list within ${waitMs / 1000} seconds`)), waitMs);
+  try {
+    return await Promise.race([lateOptions(), timeout.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function discover(agent: AgentConfig, cwd: string, modelQuery?: ExtensionModelQuery,
   observedContextWindows?: ReadonlyMap<string, number>): Promise<Model[]> {
   const runtimeModels = readAgentRuntimeModelMetadata(agent, cwd);
@@ -289,11 +335,11 @@ export async function discover(agent: AgentConfig, cwd: string, modelQuery?: Ext
     const acceptsImages = capabilities.promptCapabilities?.image === true;
     const session = await ctx.buildSession(cwd).start();
     try {
-      const options = session.newSessionResponse.configOptions ?? [];
+      const options = await sessionConfigOptions(agent, session);
       const providerHint = currentModelProvider(options, agent.id === "cline" ? agent.env.CLINE_PROVIDER : undefined);
-      const modelOption = options.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
-      if (modelOption?.type === "select") {
-        const choices = modelOption.options.flatMap(option => "options" in option ? option.options : [option]);
+      const modelOption = findModelOption(options);
+      if (modelOption) {
+        const choices = modelChoices(modelOption);
         const supportsReasoning = options.some(option => option.category === "thought_level");
         found = [
           agentModel(agent, agent.id, agent.name, supportsReasoning, undefined, observedContextWindows?.get(agent.id),

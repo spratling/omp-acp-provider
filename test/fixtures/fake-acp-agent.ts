@@ -66,6 +66,11 @@ type Script = {
   /** Leaves the model select out of `session/new`, as an agent without model choices does. */
   noModelOption?: boolean;
   /**
+   * As Kiro does when its list loads late: sends the model select in a `config_option_update` this long after
+   * `session/new`. Use with `noModelOption`.
+   */
+  lateModelOptionMs?: number;
+  /**
    * Sends Kiro's ACP updates around each tool call, in the order check K10 recorded: an optional "Tool Load"
    * `tool_call` and its `completed` update, then the bridged `tool_call` (`pending`, then `in_progress`), a 20 ms pause,
    * the MCP call, and after its result the terminal `tool_call_update`, scheduled `terminalDelayMs` (default 0) later.
@@ -83,6 +88,9 @@ type Script = {
   /** The first `session/prompt` after a `session/cancel` fails with this error; once per process, using no entry. */
   refusePromptAfterCancel?: { message: string };
 };
+
+const MODEL_OPTION = { id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
+  options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] };
 
 const script = JSON.parse(readFileSync(process.argv[2]!, "utf8")) as Script;
 const counterPath = `${script.record}.counter`;
@@ -325,15 +333,19 @@ createInterface({ input: process.stdin }).on("line", line => {
       mcpInitialized = false;
       currentMode = script.modes?.[0];
       sessionCounter += 1;
+      const sessionId = `fake-session-${sessionCounter}`;
       send({ jsonrpc: "2.0", id: message.id, result: {
-        sessionId: `fake-session-${sessionCounter}`,
+        sessionId,
         configOptions: [
           ...(script.modes ? [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: script.modes[0],
             options: script.modes.map(value => ({ name: value, value })) }] : []),
-          ...(script.noModelOption ? [] : [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "opus",
-            options: [{ name: "Opus", value: "opus" }, { name: "Sonnet", value: "sonnet" }] }]),
+          ...(script.noModelOption ? [] : [MODEL_OPTION]),
         ],
       } });
+      if (script.lateModelOptionMs !== undefined) {
+        update(sessionId, { sessionUpdate: "config_option_update", configOptions: [] });
+        setTimeout(() => update(sessionId, { sessionUpdate: "config_option_update", configOptions: [MODEL_OPTION] }), script.lateModelOptionMs);
+      }
       return;
     }
     case "session/set_config_option": {
