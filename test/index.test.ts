@@ -322,15 +322,15 @@ describe("ACP provider config and prompt", () => {
       .toEqual([expect.objectContaining({ count: 1, path: "one-shot", model: "claude/opus", forwarded: true })]);
   });
 
-  /** The models discovery reports for a fake agent registered as `fake`, given the fake agent's script options. */
-  async function discoveredInputs(script: Record<string, unknown>) {
+  /** The models discovery reports for a fake agent registered as `id`, given the fake agent's script options. */
+  async function discoveredInputs(script: Record<string, unknown>, id = "fake") {
     const dir = mkdtempSync(join(tmpdir(), "omp-acp-provider-"));
     const previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
     const scriptPath = join(dir, "script.json");
     writeFileSync(scriptPath, JSON.stringify({ record: join(dir, "record.jsonl"), prompts: [], ...script }));
     try {
       writeFileSync(join(dir, "acp-provider.json"), JSON.stringify({ agents: [
-        { id: "fake", command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
+        { id, command: process.execPath, args: [join(import.meta.dir, "fixtures", "fake-acp-agent.ts"), scriptPath] },
       ] }));
       process.env.PI_CODING_AGENT_DIR = dir;
       process.env.HOME = dir;
@@ -339,7 +339,7 @@ describe("ACP provider config and prompt", () => {
         registerProvider: (name: string, config: ProviderConfig) => { registrations.set(name, config); },
         on: () => {},
       } as unknown as ExtensionAPI);
-      const provider = registrations.get("acp-fake")!;
+      const provider = registrations.get(`acp-${id}`)!;
       const describe = (model: { id: string; input: readonly string[] }) => `${model.id}: ${model.input.join(", ")}`;
       const startup = provider.models!.map(describe);
       return { startup, discovered: (await provider.fetchDynamicModels!("unused")).map(describe) };
@@ -361,6 +361,11 @@ describe("ACP provider config and prompt", () => {
     expect((await discoveredInputs({})).discovered).toEqual(textOnly);
     expect((await discoveredInputs({ promptCapabilities: { image: false } })).discovered).toEqual(textOnly);
     expect((await discoveredInputs({ promptCapabilities: { image: true }, noModelOption: true })).discovered).toEqual(["fake: text, image"]);
+  });
+
+  test("discovery waits for Kiro's model list when it arrives after session/new", async () => {
+    expect((await discoveredInputs({ noModelOption: true, lateModelOptionMs: 100 }, "kiro")).discovered)
+      .toEqual(["kiro: text", "kiro/opus: text", "kiro/sonnet: text"]);
   });
 
   test("the claude preset registers its bare model as image-capable at startup; other agents don't", () => {

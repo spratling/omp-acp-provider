@@ -33,6 +33,11 @@ export type PresetCapabilities = {
    * reported anything, can say so. OMP keeps that row over the discovered one.
    */
   bareModelImageInput?: boolean;
+  /**
+   * The agent always has model choices, but can answer `session/new` before it has loaded them and send them afterwards
+   * in a `config_option_update`. Discovery waits for them, and fails if they don't come.
+   */
+  lateModelOption?: boolean;
 };
 
 export type AgentConfig = {
@@ -100,7 +105,8 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
   goose: { id: "goose", name: "Goose", command: "goose", args: ["acp"] },
   kimi: { id: "kimi", name: "Kimi Code", command: "kimi", args: ["acp"], metadataProvider: "moonshot" },
   kiro: { id: "kiro", name: "Kiro CLI", command: "kiro-cli", args: ["acp", "--agent-engine=v3"],
-    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true } },
+    capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true,
+      lateModelOption: true } },
   minimax: { id: "minimax", name: "MiniMax Code", command: "mcode", args: ["acp"], metadataProvider: "minimax" },
   mistral: { id: "mistral", name: "Mistral Vibe", command: "vibe-acp", args: [], metadataProvider: "mistral" },
   opencode: { id: "opencode", name: "OpenCode", command: "opencode", args: ["acp"], metadataProvider: "opencode" },

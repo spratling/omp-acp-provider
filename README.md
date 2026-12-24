@@ -139,8 +139,9 @@ the plugin's session logs; check for sensitive data before sharing them. Don't c
   `usage_update` is a runtime observation of this session; `maxTokens` comes from the client's local model metadata, the OMP
   catalog or manual config.
 
-The model list comes from the model option of ACP `session/new`. A preset's `metadataProvider` only names the OMP catalog
-namespace; it holds no static window values. Custom agents may set it too. Precedence:
+The model list comes from the model option of ACP `session/new`. Kiro can send it shortly afterwards instead; discovery waits
+up to 5 seconds for it, and otherwise fails, so OMP keeps its last cached list. A preset's `metadataProvider` only names the
+OMP catalog namespace; it holds no static window values. Custom agents may set it too. Precedence:
 
 - `contextWindow`: manual override > `usage_update` observed window > the client's local model metadata > OMP catalog > default
 - `maxTokens`: manual override > the client's local model metadata > OMP catalog > default
