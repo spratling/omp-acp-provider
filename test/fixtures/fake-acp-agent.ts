@@ -76,15 +76,14 @@ type Script = {
    */
   earlyModelSelection?: "taken" | "ignored";
   /**
-   * Sends Kiro's ACP updates around each tool call, in the order check K10 recorded: an optional "Tool Load"
+   * Sends Kiro's ACP updates around each tool call, in the order kiro-cli sends them: an optional "Tool Load"
    * `tool_call` and its `completed` update, then the bridged `tool_call` (`pending`, then `in_progress`), a 20 ms pause,
    * the MCP call, and after its result the terminal `tool_call_update`, scheduled `terminalDelayMs` (default 0) later.
    * `callTool` returns at once, so the next action runs during the delay, and the update is sent when the timer fires
-   * whether or not the prompt was cancelled. That is the fake's assumption: K10 always sent the cancel after the
-   * terminal update, so it never showed what Kiro does when the cancel comes first. `terminalStatus` defaults to
-   * `completed`, or `failed` when the result is an error, which is also an assumption: no K10 run had a call in the
-   * window. `strayTerminalAfterResult` sends, right after the result, a call with no MCP side that ends at once: a
-   * "Tool Load" one, or a bridged one for the same tool with other arguments.
+   * whether or not the prompt was cancelled. That is the fake's assumption: what Kiro does when the cancel comes
+   * before the terminal update hasn't been observed. `terminalStatus` defaults to `completed`, or `failed` when the
+   * result is an error, which is also an assumption. `strayTerminalAfterResult` sends, right after the result, a call
+   * with no MCP side that ends at once: a "Tool Load" one, or a bridged one for the same tool with other arguments.
    */
   kiroToolUpdates?: {
     toolLoad?: boolean; terminalDelayMs?: number; omitTerminal?: boolean; terminalStatus?: "completed" | "failed";

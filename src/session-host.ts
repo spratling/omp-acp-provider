@@ -109,7 +109,7 @@ type HandoverOutcome = "sent" | "run-ended" | "timeout" | "refused" | "first-fai
 
 /**
  * A Kiro handover in progress: the held call was answered, and the input waits until Kiro confirms the call and its
- * step stops. See Technical Plan section 3 of `plans/kiro-steering-handover-design.md`.
+ * step stops.
  */
 type HandoverRecord = {
   generation: number;
@@ -143,8 +143,8 @@ function selectedModelOf(agent: AgentConfig, modelId: string): string | undefine
 /**
  * One persistent ACP session for one OMP session and agent: its agent process, ACP session,
  * hold-mode tool bridge and ledger. What differs between agents is in its `AgentProfile`.
- * See "Stage 3: Persistent sessions" in the design. Input during a held call is handed over in the same session:
- * Claude's at once, as a second prompt (`#handoverPending`); Kiro's through the sequence of decision H1 (`#handover`).
+ * Input during a held call is handed over in the same session: Claude's at once, as a second prompt
+ * (`#handoverPending`); Kiro's once its step has stopped (`#handover`).
  */
 export class SessionHost implements ProviderSessionState {
   readonly sessionId: string;
@@ -694,7 +694,7 @@ export class SessionHost implements ProviderSessionState {
     return candidates.length === 1 ? candidates[0]![0] : null;
   }
 
-  /** Kiro: the held call was just answered; waits for its terminal update, then cancels Kiro's step (decision H1). */
+  /** Kiro: the held call was just answered; waits for its terminal update, then cancels Kiro's step. */
   #startHandover(held: { call: HeldCall; ompId?: string }, input: PromptBlock[]): void {
     this.#dropHandover("aborted");
     const handover: HandoverRecord = {

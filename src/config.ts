@@ -115,7 +115,7 @@ export const AUTO_AGENT_PRESETS: Record<string, Pick<AgentConfig, "id" | "name" 
 
 /** A weekly limit whose reset is further away than this stops the run instead of falling back. */
 export const DEFAULT_WEEKLY_STOP_THRESHOLD_MS = 12 * 60 * 60 * 1000;
-/** Default hold limit: 55 minutes, below the 1-hour prompt cache. Check 0.7 may lower it. */
+/** Default hold limit: 55 minutes, below the 1-hour prompt cache. */
 export const DEFAULT_HOLD_LIMIT_MS = 55 * 60 * 1000;
 /** A shorter hold would end most tool calls in a reseed. */
 export const MIN_HOLD_LIMIT_MS = 60 * 1000;

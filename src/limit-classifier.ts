@@ -258,8 +258,8 @@ export function formatDuration(ms: number): string {
 }
 
 /**
- * Writes a usage-limit verdict into the message's error fields, as Stage 1 of the design describes,
- * then sets `errorId` with OMP's own `classifyMessage`. A verdict of `other` changes nothing.
+ * Writes a usage-limit verdict into the message's error fields, then sets `errorId` with OMP's own `classifyMessage`.
+ * A verdict of `other` changes nothing.
  */
 export function applyLimitVerdict(message: ErrorFields, verdict: LimitVerdict, options: ApplyOptions): AppliedVerdict | undefined {
   if (verdict.kind !== "usage-limit") return undefined;

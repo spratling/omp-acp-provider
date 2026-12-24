@@ -699,12 +699,12 @@ describe("SessionHost with Kiro's profile", () => {
   const kiroRequest = (host: SessionHost, messages: Message[], options: Parameters<typeof request>[2] = {}) =>
     request(host, messages, { modelId: "kiro/sonnet", ...options });
   const bridgedNotices = (name: string) => [
-    // Kiro loads a deferred MCP tool first, then calls it (check K9).
+    // Kiro loads a deferred MCP tool first, then calls it.
     { toolNotice: { title: "Tool Load", kiro: { rawInputId: `tool::omp-native-tools::${name}` } } },
     { toolNotice: { title: `@omp-native-tools/${name}`, kiro: { serverName: "omp-native-tools" } } },
   ];
 
-  test("CUJ 1: three requests across two held calls send one session/prompt to a locked session", async () => {
+  test("three requests across two held calls send one session/prompt to a locked session", async () => {
     const env = setupKiro({ prompts: [{ actions: [
       ...bridgedNotices("read"), { call: { name: "read", arguments: { path: "1" } }, echo: true },
       ...bridgedNotices("bash"), { call: { name: "bash", arguments: { command: "ls" } }, echo: true },
@@ -781,7 +781,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(env.reseeds.at(-1)).toEqual(["input-with-siblings", undefined]);
   });
 
-  test("CUJ 2, Claude's profile: the same request still hands over with a second session/prompt", async () => {
+  test("Claude's profile: the same request still hands over with a second session/prompt", async () => {
     const reseeds: string[] = [];
     const env = setup({ prompts: [
       { actions: [{ call: { name: "read", arguments: {} } }] },
@@ -795,7 +795,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(reseeds).toEqual(["no-session"]);
   });
 
-  describe("the handover of input during a held call (H1)", () => {
+  describe("the handover of input during a held call", () => {
     const held = { call: { name: "bash", arguments: { command: "make" } } };
     const handovers = (env: Env) => env.logEvents().filter(entry => entry.event === "handover");
     const isIn = (method: string) => (entry: Record<string, any>) => entry.dir === "in" && entry.message.method === method;
@@ -1090,7 +1090,7 @@ describe("SessionHost with Kiro's profile", () => {
     await expectGone(await receivedBy(env, "initialize", 2));
   });
 
-  test("CUJ 5: a Kiro usage-limit error on a held call's run keeps data.errorType and clears the ledger", async () => {
+  test("a Kiro usage-limit error on a held call's run keeps data.errorType and clears the ledger", async () => {
     const env = setupKiro({ prompts: [{ actions: [
       { call: { name: "read", arguments: {} } },
       { error: { code: -32000, message: "You've reached your monthly usage limit.", data: { errorType: "UsageLimitReachedError" } } },
@@ -1138,7 +1138,7 @@ describe("SessionHost with Kiro's profile", () => {
 
   const usageOf = (reply: Awaited<ReturnType<typeof request>>) => reply.message.usage.contextTokens;
 
-  test("CUJ 4: the context figure is Kiro's percentage scaled so 80% is the full window, and nothing before the first", async () => {
+  test("the context figure is Kiro's percentage scaled so 80% is the full window, and nothing before the first", async () => {
     const env = setupKiro({ prompts: [
       { actions: [{ text: "no percentage yet" }] },
       { actions: [{ sessionInfo: { percent: 40 } }, { text: "forty" }] },
@@ -1155,7 +1155,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(usageOf(await kiroRequest(host, history))).toBe(200_000);
   });
 
-  test("CUJ 4: a Kiro compaction during a step reports the full window until OMP compacts, then reseeds with agent-compacted", async () => {
+  test("a Kiro compaction during a step reports the full window until OMP compacts, then reseeds with agent-compacted", async () => {
     const env = setupKiro({ prompts: [
       { actions: [{ sessionInfo: { percent: 76 } }, { text: "working" }, { sessionInfo: { percent: 20 } },
         { call: { name: "read", arguments: {} }, echo: true }, { sessionInfo: { percent: 22 } }, { text: " more" }] },
@@ -1177,7 +1177,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(usageOf(third)).toBe(12_500);
   });
 
-  test("CUJ 4: a Kiro compaction while a call is held is reported on the next step", async () => {
+  test("a Kiro compaction while a call is held is reported on the next step", async () => {
     const env = setupKiro({ prompts: [{ actions: [
       { sessionInfo: { percent: 70 } }, { startCall: { name: "bash", arguments: {} } }, { sleep: 150 },
       { sessionInfo: { percent: 15 } }, { awaitCalls: true, echo: true },
@@ -1191,7 +1191,7 @@ describe("SessionHost with Kiro's profile", () => {
     expect(usageOf(second)).toBe(200_000);
   });
 
-  test("CUJ 3: a result at the limit is answered; one character more reseeds with the whole result in the replay", async () => {
+  test("a result at the limit is answered; one character more reseeds with the whole result in the replay", async () => {
     const env = setupKiro({ kiroTruncateResults: true, prompts: [
       { actions: [{ call: { name: "read", arguments: { path: "1" } } }, { call: { name: "read", arguments: { path: "2" } } }] },
       { actions: [{ text: "read it all" }] },
