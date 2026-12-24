@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Flag, classifyMessage, is, retriable } from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -192,19 +192,22 @@ describe("formatting", () => {
 });
 
 describe("installed OMP version", () => {
-  test("the installed @oh-my-pi/pi-ai matches `omp --version`", () => {
+  // Releases within a major version come almost daily; `bun run test:omp` tests against the installed one.
+  test("the installed @oh-my-pi/pi-ai has the major version of `omp --version`", () => {
     // The package's entry point is src/index.ts, one folder below its package.json.
     const packagePath = join(dirname(fileURLToPath(import.meta.resolve("@oh-my-pi/pi-ai"))), "..", "package.json");
     const installed = (JSON.parse(readFileSync(packagePath, "utf8")) as { version: string }).version;
+    // `bun run test` puts node_modules/.bin first, whose `omp` is the package's own version.
+    const path = (process.env.PATH ?? "").split(delimiter).filter(entry => !/node_modules[\\/]\.bin[\\/]?$/.test(entry)).join(delimiter);
     let output: string;
     try {
-      output = execFileSync("omp", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      output = execFileSync("omp", ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, PATH: path } });
     } catch {
       console.warn("Skipped the OMP version check: `omp` is not on PATH.");
       return;
     }
-    const running = /^omp\/(\d+\.\d+\.\d+)\b/.exec(output.trim())?.[1];
+    const running = /^omp\/(\d+)\./.exec(output.trim())?.[1];
     expect(running).toBeDefined();
-    expect(installed).toBe(running!);
+    expect(installed.split(".")[0]).toBe(running!);
   });
 });
