@@ -17,6 +17,8 @@ upstream's.
 - Kiro's model list no longer shrinks to the bare `kiro` model when Kiro answers `session/new` before its list has loaded,
   which made OMP report fallback chains with "unknown model: acp-kiro/...". Discovery waits up to 5 seconds for the list;
   if it doesn't come, OMP keeps the last cached one.
+- A request for a Kiro model no longer runs Kiro's default model when Kiro's model list loads late. The plugin selects the
+  model anyway, and if Kiro doesn't confirm it, the request fails before anything is sent.
 
 ## 0.5.0 - 2026-12-14
 

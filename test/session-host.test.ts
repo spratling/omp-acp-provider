@@ -34,7 +34,7 @@ afterEach(async () => {
 type ScriptOptions = {
   prompts: { actions: unknown[] }[]; refuseConcurrentPrompt?: boolean; ignoreCancel?: boolean; failUntil?: unknown;
   hang?: { method: string; configId?: string; skip?: number }; failMethod?: string;
-  promptCapabilities?: { image?: boolean };
+  promptCapabilities?: { image?: boolean }; noModelOption?: boolean;
 };
 
 function setup(script: ScriptOptions, hostOptions: Partial<SessionHostOptions> = {}) {
@@ -497,6 +497,15 @@ describe("SessionHost model selection", () => {
   });
 });
 
+describe("SessionHost with an agent without model choices", () => {
+  test("a named model is not sent", async () => {
+    const env = setup({ prompts: [{ actions: [{ text: "one" }] }], noModelOption: true });
+    const answer = await request(env.makeHost(), [user("a")], { modelId: "claude/sonnet" });
+    expect(answer.text).toBe("one");
+    expect(env.received("session/set_config_option")).toHaveLength(0);
+  });
+});
+
 describe("SessionHost startup cancellation", () => {
   test("a request aborted before it starts starts no agent", async () => {
     const env = setup({ prompts: [{ actions: [{ text: "never" }] }] });
@@ -676,7 +685,8 @@ describe("SessionHost with Kiro's profile", () => {
     process.env.PI_CODING_AGENT_DIR = env.dir;
     Object.assign(env.agent, {
       id: "kiro", name: "Kiro CLI",
-      capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true },
+      capabilities: { bridgeOnlyPermissions: true, kiroAgentMode: true, kiroLimitRecognition: true, persistentSession: true,
+        lateModelOption: true },
     }, agentFields);
     const reseeds: [string, number | undefined][] = [];
     // The profile is built here, after the agent fields are set, with a version read that starts no process.
@@ -1007,6 +1017,51 @@ describe("SessionHost with Kiro's profile", () => {
     expect(second.text).toBe("two");
     expect(env.received("session/set_config_option").map(message => [message.params.configId, message.params.value]))
       .toEqual([["mode", "omp-acp-provider"], ["model", "sonnet"], ["model", "opus"]]);
+  });
+
+  describe("when session/new comes without the model list", () => {
+    const late = { noModelOption: true, earlyModelSelection: "taken", lateModelOptionMs: 50 };
+    const twoPrompts = [{ actions: [{ text: "one" }] }, { actions: [{ text: "two" }] }];
+    /** The list comes from a timer in the fake agent's process, so its record is polled for, as in `receivedBy`. */
+    const lateListSent = async (env: ReturnType<typeof setupKiro>) => {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (env.records().some(entry => entry.event === "lateModelList")) return;
+        await Bun.sleep(10);
+      }
+      throw new Error("the fake agent never sent its late model list");
+    };
+    const modelSets = (env: ReturnType<typeof setupKiro>) => env.received("session/set_config_option")
+      .filter(message => message.params.configId === "model").map(message => message.params.value);
+
+    for (const [label, secondModel, sets, plans] of [
+      ["the requested model is selected once and kept", "kiro/sonnet", ["sonnet"], ["no-session", "resume"]],
+      ["another model can be selected later", "kiro/opus", ["sonnet", "opus"], ["no-session", "resume"]],
+      // The default model is unknown, so only a new session gets back to it.
+      ["the bare model after an explicit one starts a new session", "kiro", ["sonnet"], ["no-session", "model-changed"]],
+    ] as const) {
+      test(label, async () => {
+        const env = setupKiro({ ...late, prompts: twoPrompts });
+        const host = env.makeHost();
+        const first = await kiroRequest(host, [user("a")]);
+        expect(first.text).toBe("one");
+        await lateListSent(env);
+        const second = await kiroRequest(host, [user("a"), first.message, user("b")], { modelId: secondModel });
+        expect(second.text).toBe("two");
+        expect(modelSets(env)).toEqual([...sets]);
+        expect(env.plans()).toEqual([...plans]);
+        expect(env.received("session/new")).toHaveLength(plans[1] === "resume" ? 1 : 2);
+      });
+    }
+
+    test("a selection Kiro doesn't confirm fails before any prompt", async () => {
+      const env = setupKiro({ ...late, earlyModelSelection: "ignored", prompts: [{ actions: [{ text: "never" }] }] });
+      const host = env.makeHost();
+      const failed = await kiroRequest(host, [user("a")]);
+      expect(failed.result).toMatchObject({ kind: "failed", aborted: false });
+      expect(failed.message.errorMessage).toContain("did not switch to the model sonnet");
+      expect(env.received("session/prompt")).toHaveLength(0);
+      await expectTornDownNow(env, host);
+    });
   });
 
   test("an abort while the mode lock goes unanswered stops the agent and sends no prompt", async () => {

@@ -71,6 +71,11 @@ type Script = {
    */
   lateModelOptionMs?: number;
   /**
+   * With `noModelOption`: answers a model selection anyway, as Kiro does before its list loads. `taken` reports the
+   * model back as the only choice; `ignored` reports no model option.
+   */
+  earlyModelSelection?: "taken" | "ignored";
+  /**
    * Sends Kiro's ACP updates around each tool call, in the order check K10 recorded: an optional "Tool Load"
    * `tool_call` and its `completed` update, then the bridged `tool_call` (`pending`, then `in_progress`), a 20 ms pause,
    * the MCP call, and after its result the terminal `tool_call_update`, scheduled `terminalDelayMs` (default 0) later.
@@ -102,6 +107,7 @@ let sessionCounter = 0;
 let mcp: { url: string; headers: Record<string, string> } | undefined;
 let mcpInitialized = false;
 let currentMode: string | undefined;
+let currentModel: string | undefined;
 let cancelSeen = false;
 let refusedAfterCancel = false;
 
@@ -332,6 +338,7 @@ createInterface({ input: process.stdin }).on("line", line => {
       mcp = fromMeta ?? (fromAcp ? { url: fromAcp.url!, headers: Object.fromEntries((fromAcp.headers ?? []).map(h => [h.name, h.value])) } : undefined);
       mcpInitialized = false;
       currentMode = script.modes?.[0];
+      currentModel = undefined;
       sessionCounter += 1;
       const sessionId = `fake-session-${sessionCounter}`;
       send({ jsonrpc: "2.0", id: message.id, result: {
@@ -344,12 +351,25 @@ createInterface({ input: process.stdin }).on("line", line => {
       } });
       if (script.lateModelOptionMs !== undefined) {
         update(sessionId, { sessionUpdate: "config_option_update", configOptions: [] });
-        setTimeout(() => update(sessionId, { sessionUpdate: "config_option_update", configOptions: [MODEL_OPTION] }), script.lateModelOptionMs);
+        setTimeout(() => {
+          update(sessionId, { sessionUpdate: "config_option_update",
+            configOptions: [{ ...MODEL_OPTION, currentValue: currentModel ?? MODEL_OPTION.currentValue }] });
+          record({ event: "lateModelList" });
+        }, script.lateModelOptionMs);
       }
       return;
     }
     case "session/set_config_option": {
       const params = message.params as { configId?: string; value?: string };
+      if (params.configId === "model" && script.earlyModelSelection) {
+        const { value } = params;
+        const taken = script.earlyModelSelection === "taken";
+        if (taken) currentModel = value;
+        send({ jsonrpc: "2.0", id: message.id, result: {
+          configOptions: taken ? [{ ...MODEL_OPTION, currentValue: value, options: [{ name: value, value }] }] : [],
+        } });
+        return;
+      }
       const readback = script.modeReadback ?? "kiro";
       if (!script.modes || params.configId !== "mode" || readback === "none") {
         send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [] } });

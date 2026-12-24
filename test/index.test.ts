@@ -415,6 +415,25 @@ describe("ACP provider config and prompt", () => {
     });
   });
 
+  test("Kiro: selects the requested model when session/new comes without the model list", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], noModelOption: true, earlyModelSelection: "taken",
+      prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records }) => {
+      expect(reply.stopReason).toBe("stop");
+      const sets = records.filter(entry => entry.dir === "in" && entry.message.method === "session/set_config_option")
+        .map(entry => [entry.message.params.configId, entry.message.params.value]);
+      expect(sets).toEqual([["mode", "omp-acp-provider"], ["model", "sonnet"]]);
+    });
+  });
+
+  test("Kiro: fails before any prompt when it doesn't confirm a model selected before its list loaded", async () => {
+    await runAsKiro({ modes: ["vibe", "omp-acp-provider"], noModelOption: true, earlyModelSelection: "ignored",
+      prompts: [{ actions: [{ text: "done" }] }] }, ({ reply, records }) => {
+      expect(reply.stopReason).toBe("error");
+      expect(reply.errorMessage).toContain("did not switch to the model sonnet");
+      expect(prompts(records)).toHaveLength(0);
+    });
+  });
+
   test("Kiro: fails before any prompt when the mode reads back as another one", async () => {
     await runAsKiro({ modes: ["vibe", "omp-acp-provider"], modeReadback: "stay", prompts: [{ actions: [{ text: "done" }] }] },
       ({ reply, records, log }) => {
