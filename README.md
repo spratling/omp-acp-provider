@@ -380,9 +380,9 @@ stalls), with these differences:
   `kiro-compacted`. The plugin then reports a full context, so OMP compacts at its next check, and when OMP's compacted history
   arrives it starts a new session (`agent-compacted`) instead of replaying the history Kiro had already summarized.
 - **After a kiro-cli upgrade.** From a checkout of this repository,
-  `bun plans/kiro-probe/handover-k10.ts --reps 3 --arms explicit` runs three handovers against the `kiro-cli` on PATH (about
-  0.03 credits). It overwrites `plans/kiro-probe/handover-k10-run.txt`. If the handover stops working, set
-  `"inputHandover": false` on the `kiro` entry.
+  `bun scripts/kiro-handover-check.ts --reps 3 --arms explicit` runs three handovers against the `kiro-cli` on PATH (about
+  0.03 credits) and prints where it wrote the event log. If the handover stops working, set `"inputHandover": false` on the
+  `kiro` entry.
 
 **Rolling back.** A plugin version from before Kiro's persistent sessions runs Kiro one-shot, and Claude one-shot unless its
 entry sets `persistentSession: true`. If you set `persistentSession` on `kiro`, that version rejects the key and doesn't load at

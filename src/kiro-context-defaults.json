@@ -1,5 +1,5 @@
 {
-  "note": "75% of each Kiro model's window as measured on 2026-12-11 (kiro-cli 3.10.2), rounded down to 1,000 tokens. See \"Follow-up to K8\" in plans/kiro-persistent-sessions-design.md. The learned file overrides these values.",
+  "note": "75% of each Kiro model's window as measured on 2026-12-11 (kiro-cli 3.10.2), rounded down to 1,000 tokens. The learned file overrides these values.",
   "windows": {
     "amazon-ergo": 729000,
     "claude-opus-5.5": 875000,

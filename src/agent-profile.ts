@@ -14,8 +14,7 @@ export type ToolCallUpdate = acp.ToolCall | acp.ToolCallUpdate;
 
 /**
  * What differs between agents on the persistent path. The host keeps everything else: the ledger, the request
- * planner, held calls and their queue, the watchdog and the timeouts. See "The agent profile" in
- * `plans/kiro-persistent-sessions-design.md`.
+ * planner, held calls and their queue, the watchdog and the timeouts.
  */
 export type AgentProfile = {
   /** Runs before the agent process starts, on every reseed. */
@@ -51,7 +50,7 @@ export type AgentProfile = {
   /**
    * New input while a call is held. "prompt": answer the held call, then send the input as a second prompt at once
    * (Claude). "reseed": reseed with `input-during-hold`. "handover": answer the held call, wait for the agent's
-   * terminal update for it, cancel the agent's step, then send the input in the same session (Kiro, decision H1).
+   * terminal update for it, cancel the agent's step, then send the input in the same session (Kiro).
    */
   inputDuringHold: "prompt" | "reseed" | "handover";
   /** Reads the agent's version when ACP `initialize` reports none; undefined when it can't be read. */

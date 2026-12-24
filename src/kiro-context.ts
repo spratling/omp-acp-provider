@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 /**
  * The context window the plugin reports to OMP for each Kiro model: the measurements shipped with the plugin
- * (`kiro-context-defaults.json`, from Stage 0); a model not in it gets the plugin's default. See decision W1.
+ * (`kiro-context-defaults.json`); a model not in it gets the plugin's default.
  *
  * The plugin doesn't learn windows from Kiro's updates: the breakdown's token counts are Kiro's own estimates, while
  * the overall percentage comes from the model's real count, so dividing one by the other gives the window times the

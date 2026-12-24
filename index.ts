@@ -88,8 +88,8 @@ const RESTART_NOTICE_REASONS: ReadonlySet<ReseedReason> = new Set<ReseedReason>(
 ]);
 
 /**
- * The notice for a Kiro restart caused by input during a held call (Technical Plan section 5 of
- * `plans/kiro-steering-handover-design.md`). The input may be the advisor's, so it doesn't say the user sent it.
+ * The notice for a Kiro restart caused by input during a held call. The input may be the advisor's, so it doesn't say
+ * the user sent it.
  */
 function restartNotice(reason: ReseedReason, contextPercent: number | undefined): string {
   const context = contextPercent === undefined ? `reason: ${reason}` : `context ${Math.round(contextPercent)}% full; reason: ${reason}`;
@@ -147,7 +147,7 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
   pi.on("session_switch", onSession);
   const agents = readAgents();
   for (const agent of agents) {
-    // Kiro: the measured windows shipped with the plugin, reported when OMP reads the model list (decision W1).
+    // Kiro: the measured windows shipped with the plugin, reported when OMP reads the model list.
     const observedContextWindows = new Map<string, number>(agent.capabilities?.kiroAgentMode ? Object.entries(seedKiroWindows()) : []);
     const runtimeModels = readAgentRuntimeModelMetadata(agent);
     const initial = [agentModel(agent, agent.id, agent.name, false, undefined, undefined, getRuntimeModelMetadata(agent, agent.id, runtimeModels),

@@ -154,7 +154,7 @@ export class ModeLockError extends Error {
 
 /**
  * Locks a Kiro session to the agent `omp-acp-provider`, failing closed. Selects it as the session's mode, then reads the
- * mode back from the response's `configOptions` (check K3: Kiro answers a mode it can't find with no error and leaves
+ * mode back from the response's `configOptions` (Kiro answers a mode it can't find with no error and leaves
  * the session in `vibe`, so the readback is the only check). Logs `mode-not-locked` and throws `ModeLockError` when
  * Kiro doesn't offer the mode or reports another one.
  */
@@ -219,7 +219,7 @@ export function applyKiroLimit(message: ErrorFields, verdict: KiroLimitVerdict):
   return displayText;
 }
 
-/** The line OMP's system prompt follows at the head of a persistent Kiro session's seed (tested in check K1). */
+/** The line OMP's system prompt follows at the head of a persistent Kiro session's seed. */
 export const KIRO_SEED_FRAMING = "Instructions from the application you are running inside (OMP, a coding-agent host):";
 
 /** Kiro's context use in a `session_info_update`, a percent (0 to 100), or undefined when the update carries none. */
@@ -236,7 +236,7 @@ export const KIRO_TOOL_RESULT_MARGIN = 1_000;
 
 /**
  * Whether a percentage drop means Kiro compacted the session: from at least half full to at most half the earlier
- * figure. Check K4 found no compaction signal, so this drop is the only rule; it is set high so normal changes don't
+ * figure. Kiro sends no compaction signal, so this drop is the only rule; it is set high so normal changes don't
  * trigger it.
  */
 export function isKiroCompaction(previous: number | undefined, next: number): boolean {
@@ -328,9 +328,8 @@ function cachedAgentVersion(agent: AgentConfig): Promise<string | undefined> {
 /**
  * Kiro (`kiro-cli acp --agent-engine=v3`) on the persistent path: the hold bridge in ACP `mcpServers`, the session
  * locked to the agent `omp-acp-provider`, OMP's system prompt at the head of the seed, and input during a held call
- * handed over in the same session (decision H1 in `plans/kiro-steering-handover-design.md`): answer the call, wait for
- * Kiro's terminal update for it, cancel Kiro's step, then send the input. With `inputHandover: false`, `profileFor`
- * gives a copy that restarts instead.
+ * handed over in the same session: answer the call, wait for Kiro's terminal update for it, cancel Kiro's step, then
+ * send the input. With `inputHandover: false`, `profileFor` gives a copy that restarts instead.
  */
 export const kiroProfile: AgentProfile = {
   prepare: ({ agent, log }) => prepareKiroHome(agent, log),
@@ -349,7 +348,7 @@ export const kiroProfile: AgentProfile = {
   isBridgeCall: update => {
     const { title, rawInput, _meta } = update as KiroToolUpdate;
     if ((title ?? "").startsWith(KIRO_BRIDGE_TITLE_PREFIX) || _meta?.kiro?.serverName === BRIDGE_SERVER_NAME) return true;
-    // Kiro defers MCP tools: before the real call it loads the tool, with rawInput.id "tool::<server>::<tool>" (check K9).
+    // Kiro defers MCP tools: before the real call it loads the tool, with rawInput.id "tool::<server>::<tool>".
     const id = (rawInput as { id?: unknown } | undefined)?.id;
     return typeof id === "string" && id.startsWith(`tool::${BRIDGE_SERVER_NAME}::`);
   },
