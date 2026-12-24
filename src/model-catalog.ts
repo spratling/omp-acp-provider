@@ -284,7 +284,7 @@ export const MODEL_LIST_WAIT_MS = 5_000;
 
 type SelectOption = Extract<acp.SessionConfigOption, { type: "select" }>;
 
-function findModelOption(options: readonly acp.SessionConfigOption[]): SelectOption | undefined {
+export function findModelOption(options: readonly acp.SessionConfigOption[]): SelectOption | undefined {
   return options.find((option): option is SelectOption =>
     option.type === "select" && (option.category === "model" || option.id === "model"));
 }
@@ -323,6 +323,29 @@ export async function sessionConfigOptions(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** The id of Kiro's model option, for selecting a model before `session/new` offers the option. */
+const LATE_MODEL_OPTION_ID = "model";
+
+/**
+ * Selects `value` as the session's model; returns false for an agent without model choices. An agent with
+ * `lateModelOption` takes the selection before its list has loaded, so it is sent even when `session/new` had no model
+ * option. The response must then report the model: otherwise the agent would run its default one unnoticed.
+ */
+export async function selectModel(
+  agent: AgentConfig,
+  newSessionOptions: readonly acp.SessionConfigOption[] | null | undefined,
+  value: string,
+  setOption: (configId: string, value: string) => Promise<acp.SetSessionConfigOptionResponse>,
+): Promise<boolean> {
+  const option = findModelOption(newSessionOptions ?? []);
+  if (!option && !agent.capabilities?.lateModelOption) return false;
+  const response = await setOption(option?.id ?? LATE_MODEL_OPTION_ID, value);
+  if (!option && findModelOption(response.configOptions ?? [])?.currentValue !== value) {
+    throw new Error(`ACP provider: ${agent.name} did not switch to the model ${value}. The request was not sent.`);
+  }
+  return true;
 }
 
 export async function discover(agent: AgentConfig, cwd: string, modelQuery?: ExtensionModelQuery,

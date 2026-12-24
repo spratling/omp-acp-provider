@@ -16,7 +16,7 @@ import { seedKiroWindows } from "./src/kiro-context";
 import { agentErrorTexts, applyLimitVerdict, classifyAgentFailure, classifyFinalText, LimitReplyError } from "./src/limit-classifier";
 import {
   agentModel, codeBuddyLocalStorageDirectory, currentModelProvider, discover, findCatalogModel, getRuntimeModelMetadata,
-  readAgentRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels,
+  readAgentRuntimeModelMetadata, readCodeBuddyRuntimeModels, readOpenCodeRuntimeModels, selectModel,
 } from "./src/model-catalog";
 import {
   composeOmpSystemPrompt, gateImages, hasMessageContent, OMP_TOOL_POLICY, oneShotPromptBlocks, promptInstructions, sendableBlocks,
@@ -283,11 +283,11 @@ export default function ompAcpProvider(pi: ExtensionAPI) {
                       kiroAgentFilePath(agent),
                     );
                   }
-                  const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
-                  if (selectedModel && modelOption?.type === "select") {
-                    await ctx.request(acp.methods.agent.session.setConfigOption, {
-                      sessionId: session.sessionId, configId: modelOption.id, value: selectedModel,
-                    }, { cancellationSignal: acpController.signal });
+                  if (selectedModel) {
+                    await selectModel(agent, session.newSessionResponse.configOptions, selectedModel,
+                      (configId, value) => ctx.request(acp.methods.agent.session.setConfigOption, {
+                        sessionId: session.sessionId, configId, value,
+                      }, { cancellationSignal: acpController.signal }));
                   }
                   const prompt = sendableBlocks(promptBlocks, capabilities, sessionLog(), { path: "one-shot", model: model.id });
                   const run = session.prompt(prompt as Parameters<typeof session.prompt>[0], { cancellationSignal: acpController.signal });

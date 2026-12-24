@@ -11,6 +11,7 @@ import { classifyFinalText, LimitReplyError } from "./limit-classifier";
 import {
   clear, planRequest, recordReseed, recordStep, systemKeyOf, toolsKeyOf, type HostLedger, type HostState, type ReseedReason,
 } from "./ledger";
+import { findModelOption, selectModel } from "./model-catalog";
 import { composeOmpSystemPrompt, inputPromptBlocks, sendableBlocks, type PromptBlock } from "./prompt-render";
 import type { SessionLog } from "./session-log";
 import { createHoldToolBridge, mcpToolContent, type HeldCall, type HoldToolBridge } from "./tool-bridge";
@@ -175,8 +176,10 @@ export class SessionHost implements ProviderSessionState {
   #model: string | undefined;
   /** The OMP model id of the latest request, for the `images` log event. */
   #modelId = "";
-  #modelConfigId: string | undefined;
-  /** The model option's value when the session was created: the agent's default, which the bare model returns to. */
+  /**
+   * The model option's value when the session was created: the agent's default, which the bare model returns to.
+   * Undefined for an agent without model choices, and when the session started before the agent's list had loaded.
+   */
   #defaultModel: string | undefined;
   #outstanding = 0;
   /** Claude's handover: input was sent as a second prompt while the held call's run went on. */
@@ -332,6 +335,11 @@ export class SessionHost implements ProviderSessionState {
       await this.#reseed(plan.reason, model, context, messages, selected);
       return;
     }
+    if (selected === undefined && this.#model !== undefined && this.#defaultModel === undefined) {
+      // The session started before its model list loaded, so the default to go back to is unknown: a new session has it.
+      await this.#reseed("model-changed", model, context, messages, selected);
+      return;
+    }
     const held = this.#held;
     if (plan.toolResult && (!held || held.ompId !== plan.toolResult.toolCallId || !held.call.open)) {
       await this.#reseed("run-failed", model, context, messages, selected);
@@ -482,9 +490,7 @@ export class SessionHost implements ProviderSessionState {
         newSession: session.newSessionResponse, log: this.#options.log,
       });
       if (generation !== this.#generation) throw new Error(CLOSED_ERROR);
-      const modelOption = session.newSessionResponse.configOptions?.find(option => option.type === "select" && (option.category === "model" || option.id === "model"));
-      this.#modelConfigId = modelOption?.id;
-      this.#defaultModel = typeof modelOption?.currentValue === "string" ? modelOption.currentValue : undefined;
+      this.#defaultModel = findModelOption(session.newSessionResponse.configOptions ?? [])?.currentValue;
       this.#model = undefined;
       this.state = "open";
       recordReseed(this.ledger, systemKeyOf(systemPrompt), toolsKeyOf(tools));
@@ -503,12 +509,16 @@ export class SessionHost implements ProviderSessionState {
 
   /** Selects `selected`, or for the bare model (undefined) after an explicit one, the model the session started with. */
   async #setModel(selected: string | undefined): Promise<void> {
-    if (!this.#modelConfigId || !this.#session || !this.#process) return;
+    if (!this.#session || !this.#process) return;
     const value = selected ?? (this.#model !== undefined ? this.#defaultModel : undefined);
     if (value === undefined) return;
-    await this.#process.connection.agent.request(acp.methods.agent.session.setConfigOption, {
-      sessionId: this.#session.sessionId, configId: this.#modelConfigId, value,
-    });
+    const session = this.#session;
+    const connection = this.#process.connection.agent;
+    const set = await selectModel(this.#options.agent, session.newSessionResponse.configOptions, value,
+      (configId, modelValue) => connection.request(acp.methods.agent.session.setConfigOption, {
+        sessionId: session.sessionId, configId, value: modelValue,
+      }));
+    if (!set) return;
     this.#model = selected;
     this.#options.log.write("model-set", { model: value, ...(selected === undefined ? { restored: true } : {}) });
   }
